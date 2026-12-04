@@ -664,6 +664,11 @@ impl NexoMod {
             edition: Some(build.edition),
             sha256: Some(actual),
         });
+        // The folder scan may already list this jar under a stand-in entry; keep the one just made.
+        if let Some(made) = instance.mods.pop() {
+            instance.mods.retain(|m| m.file_name != made.file_name);
+            instance.mods.push(made);
+        }
 
         Ok(())
     }
@@ -755,7 +760,7 @@ impl NexoMod {
             }
         }
 
-        for name in names {
+        for name in &names {
             for candidate in [name.clone(), format!("{name}.disabled")] {
                 let path = mods.join(candidate);
                 if path.exists() {
@@ -764,7 +769,7 @@ impl NexoMod {
             }
         }
 
-        instance.mods.retain(|m| m.source != ModSource::NexoMod);
+        instance.mods.retain(|m| m.source != ModSource::NexoMod && !names.contains(&m.file_name));
         Ok(())
     }
 

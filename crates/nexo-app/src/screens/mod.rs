@@ -11,6 +11,7 @@ pub mod server_dashboard;
 pub mod server_wizard;
 pub mod settings;
 pub mod skins;
+pub mod stats;
 pub mod welcome;
 
 use crate::theme;
@@ -44,6 +45,7 @@ static CAPES: LazyLock<svg::Handle> =
     LazyLock::new(|| icon("M7 3h10l1 3-2 15-4-2-4 2-2-15zM7 3c1 2 3 3 5 3s4-1 5-3"));
 static HISTORY: LazyLock<svg::Handle> =
     LazyLock::new(|| icon("M12 8v5l3 2M3 12a9 9 0 109-9 9 9 0 00-6.4 2.6L3 8M3 3v5h5"));
+static STATS: LazyLock<svg::Handle> = LazyLock::new(|| icon("M4 20V12M10 20V5M16 20V9M22 20H2"));
 static SERVERS: LazyLock<svg::Handle> =
     LazyLock::new(|| icon("M4 4h16v6H4zM4 14h16v6H4zM8 7h.01M8 17h.01"));
 static SETTINGS: LazyLock<svg::Handle> = LazyLock::new(|| {
@@ -74,11 +76,16 @@ pub fn arrive<'a>(app: &App, index: usize, content: impl Into<Element<'a, Messag
     reveal(content, crate::motion::Motion::stagger(page, index), 8.0)
 }
 
+/// Rail spacing. Nine 44px entries, the logo and Play need 588px at these
+/// values, which fits the window's 600px minimum height (10px gaps needed 640).
+const RAIL_GAP: f32 = 6.0;
+const RAIL_PAD: f32 = 12.0;
+
 /// Where a section's highlight sits on the rail. Follows the column in
 /// [`sidebar`]: top padding, logo, its gap, the spacer, then 44px entries.
 pub fn rail_y(section: &Screen) -> f32 {
-    const FIRST: f32 = 14.0 + 40.0 + 10.0 + 10.0 + 10.0;
-    const STEP: f32 = 44.0 + 10.0;
+    const FIRST: f32 = RAIL_PAD + 40.0 + RAIL_GAP + 10.0 + RAIL_GAP;
+    const STEP: f32 = 44.0 + RAIL_GAP;
     let index = match section {
         Screen::Home => 0.0,
         Screen::Instances => 1.0,
@@ -86,8 +93,9 @@ pub fn rail_y(section: &Screen) -> f32 {
         Screen::Skins => 3.0,
         Screen::Capes => 4.0,
         Screen::History => 5.0,
-        Screen::Settings => 7.0,
-        _ => 6.0,
+        Screen::Stats => 6.0,
+        Screen::Settings => 8.0,
+        _ => 7.0,
     };
     FIRST + index * STEP
 }
@@ -130,7 +138,7 @@ pub fn sidebar(app: &App) -> Element<'_, Message> {
         let hover = app.motion.get(key, 0.0);
         let highlight_at = app.motion.get(crate::motion_keys::RAIL, rail_y(&app.screen.nav_group()));
         // One rail step away counts as unlit.
-        let lit = (1.0 - (highlight_at - rail_y(&screen)).abs() / 54.0).clamp(0.0, 1.0);
+        let lit = (1.0 - (highlight_at - rail_y(&screen)).abs() / (44.0 + RAIL_GAP)).clamp(0.0, 1.0);
         // The icon grows slightly under the cursor; the padding gives back what
         // it takes, so the button itself holds still.
         let grow = hover * 2.0;
@@ -164,13 +172,14 @@ pub fn sidebar(app: &App) -> Element<'_, Message> {
         nav_entry("Skins", &SKINS, Screen::Skins),
         nav_entry("Capes", &CAPES, Screen::Capes),
         nav_entry("History", &HISTORY, Screen::History),
+        nav_entry("Stats", &STATS, Screen::Stats),
         nav_entry("Servers", &SERVERS, Screen::Servers),
         nav_entry("Settings", &SETTINGS, Screen::Settings),
         Space::new().height(Fill),
         quick_play(app),
     ]
-    .spacing(10)
-    .padding([14, 12])
+    .spacing(RAIL_GAP)
+    .padding([RAIL_PAD, 12.0])
     .align_x(iced::Center);
 
     // The highlight is one element behind all the entries, not part of any of
@@ -405,4 +414,16 @@ pub fn header<'a>(
         bar = bar.push(action);
     }
     bar.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The window can be 600px tall: the rail, down to Play and its padding, must fit.
+    #[test]
+    fn the_rail_fits_the_minimum_window_height() {
+        let needed = rail_y(&Screen::Settings) + 44.0 + 2.0 * RAIL_GAP + 46.0 + RAIL_PAD;
+        assert!(needed <= 600.0, "rail needs {needed}px");
+    }
 }

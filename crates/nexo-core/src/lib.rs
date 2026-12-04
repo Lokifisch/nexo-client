@@ -16,6 +16,7 @@ pub mod github;
 pub mod hosting;
 pub mod hwkey;
 pub mod instance;
+pub mod keychain;
 pub mod java;
 pub mod minecraft;
 pub mod modrinth;
@@ -32,6 +33,7 @@ pub mod settings;
 pub mod shared_store;
 pub mod skin;
 pub mod skin_library;
+pub mod stats;
 pub mod util;
 pub mod whois;
 

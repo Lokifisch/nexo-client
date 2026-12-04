@@ -7,7 +7,7 @@
 
 use crate::error::{Error, IoContext, Result};
 use crate::instance::{InstalledMod, Instance, ModSource};
-use crate::modrinth::{Modrinth, Version};
+use crate::modrinth::{DependencyType, Modrinth, Version};
 use crate::paths::Paths;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -15,6 +15,29 @@ use std::path::{Path, PathBuf};
 /// Modrinth's slug for Fabric API. Slugs work anywhere an id does, and this
 /// one is far more recognisable than `P7dR8mSH`.
 pub const FABRIC_API: &str = "fabric-api";
+const MAX_PLAN: usize = 64;
+
+/// Fabric API is recorded by its slug, while dependencies name it by Modrinth id.
+fn canonical(id: &str) -> &str {
+    if id == "P7dR8mSH" { FABRIC_API } else { id }
+}
+
+/// One thing an install would add.
+#[derive(Debug, Clone)]
+pub struct PlanItem {
+    pub project_id: String,
+    pub title: String,
+    pub downloads: u64,
+    pub version: Version,
+    /// The project that pulled this one in, None for the one asked for.
+    pub required_by: Option<String>,
+}
+
+impl PlanItem {
+    pub fn little_vetted(&self) -> bool {
+        crate::modrinth::little_vetted(self.downloads, &self.version.date_published)
+    }
+}
 
 /// What a project is, which decides where its file belongs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -103,6 +126,31 @@ impl Content {
         project_id: &str,
         kind: ProjectKind,
     ) -> Result<()> {
+        let plan = self.plan(instance, project_id, kind).await?;
+        self.install_plan(instance, kind, &plan).await
+    }
+
+    /// Installs exactly what [`Content::plan`] listed, so what was shown is what arrives.
+    pub async fn install_plan(
+        &self,
+        instance: &mut Instance,
+        kind: ProjectKind,
+        plan: &[PlanItem],
+    ) -> Result<()> {
+        for item in plan {
+            self.install_version(instance, &item.project_id, kind, &item.version).await?;
+        }
+        Ok(())
+    }
+
+    /// The project and, for mods, the required dependencies the instance lacks, dependencies
+    /// first. Downloads no files.
+    pub async fn plan(
+        &self,
+        instance: &Instance,
+        project_id: &str,
+        kind: ProjectKind,
+    ) -> Result<Vec<PlanItem>> {
         let loader = match kind {
             ProjectKind::Mod => instance
                 .loader
@@ -114,13 +162,53 @@ impl Content {
             ProjectKind::Shader => "iris",
         };
 
-        let version = self
-            .modrinth
-            .latest_version(project_id, loader, &instance.game_version)
-            .await?;
-
-        self.install_version(instance, project_id, kind, &version)
-            .await
+        let mut seen = vec![canonical(project_id).to_string()];
+        let mut parents: Vec<Option<String>> = vec![None];
+        let mut plan = Vec::new();
+        let mut next = 0;
+        while next < seen.len() {
+            let id = seen[next].clone();
+            let required_by = parents[next].clone();
+            next += 1;
+            let version = self
+                .modrinth
+                .latest_version(&id, loader, &instance.game_version)
+                .await?;
+            let project = self.modrinth.project(&id).await?;
+            if kind == ProjectKind::Mod {
+                for dependency in &version.dependencies {
+                    if dependency.dependency_type != DependencyType::Required {
+                        continue;
+                    }
+                    // Some name only a version; its project is what has to be there.
+                    let needed = match (&dependency.project_id, &dependency.version_id) {
+                        (Some(project), _) => project.clone(),
+                        (None, Some(version)) => self.modrinth.version_project(version).await?,
+                        (None, None) => continue,
+                    };
+                    let needed = canonical(&needed);
+                    if !seen.iter().any(|id| id == needed)
+                        && !instance.mods.iter().any(|m| canonical(&m.project_id) == needed)
+                    {
+                        if seen.len() >= MAX_PLAN {
+                            return Err(Error::invalid("too many dependencies"));
+                        }
+                        seen.push(needed.to_string());
+                        parents.push(Some(id.clone()));
+                    }
+                }
+            }
+            plan.push(PlanItem {
+                project_id: id,
+                title: project.title.chars().filter(|c| !c.is_control()).collect(),
+                downloads: project.downloads,
+                version,
+                required_by,
+            });
+        }
+        // Found breadth first from the project, so reversed puts what is needed ahead of it.
+        plan.reverse();
+        Ok(plan)
     }
 
     /// Downloads and records one specific version.
@@ -154,6 +242,8 @@ impl Content {
             .await
             .ctx(&destination)?;
 
+        // The folder scan may already list this file under a stand-in entry.
+        instance.mods.retain(|m| m.file_name != file.filename);
         instance.mods.push(InstalledMod {
             project_id: project_id.to_string(),
             name: version.name.clone(),
@@ -229,7 +319,7 @@ impl Content {
         let Some(installed) = instance
             .mods
             .iter()
-            .find(|m| m.project_id == project_id)
+            .find(|m| canonical(&m.project_id) == canonical(project_id))
             .cloned()
         else {
             return Ok(());
@@ -257,7 +347,7 @@ impl Content {
             }
         }
 
-        instance.mods.retain(|m| m.project_id != project_id);
+        instance.mods.retain(|m| canonical(&m.project_id) != canonical(project_id));
         Ok(())
     }
 
@@ -314,7 +404,7 @@ impl Content {
         if instance.loader != crate::instance::Loader::Fabric {
             return Ok(());
         }
-        if instance.mods.iter().any(|m| m.project_id == FABRIC_API) {
+        if instance.mods.iter().any(|m| canonical(&m.project_id) == FABRIC_API) {
             return Ok(());
         }
 
@@ -526,5 +616,14 @@ mod tests {
         assert!(instance.mods.is_empty());
 
         tokio::fs::remove_dir_all(&temp).await.ok();
+    }
+}
+
+#[cfg(test)]
+mod canonical_tests {
+    #[test]
+    fn fabric_api_is_one_project_under_both_names() {
+        assert_eq!(super::canonical("P7dR8mSH"), super::canonical(super::FABRIC_API));
+        assert_eq!(super::canonical("AANobbMI"), "AANobbMI");
     }
 }

@@ -109,8 +109,64 @@ pub fn view<'a>(app: &'a App, instance: &'a Instance) -> Element<'a, Message> {
     .height(Fill);
     match &app.export_pick {
         Some((id, rows)) if *id == instance.id => iced::widget::stack![page, export_popup(rows)].into(),
-        _ => page.into(),
+        _ => match app.install_ask.iter().find(|q| q.instance == instance.id) {
+            Some(queued) => iced::widget::stack![page, install_popup(&queued.plan)].into(),
+            None => page.into(),
+        },
     }
+}
+
+/// Everything an install would add, before any of it is downloaded.
+fn install_popup(plan: &[nexo_core::content::PlanItem]) -> Element<'_, Message> {
+    let mut list = column![].spacing(8).padding(iced::Padding { right: 14.0, ..Default::default() });
+    // Drawn as a tree: each project, then what it pulls in, one step further in.
+    let mut rows: Vec<(usize, &nexo_core::content::PlanItem)> = Vec::new();
+    let mut open: Vec<(usize, &nexo_core::content::PlanItem)> =
+        plan.iter().filter(|i| i.required_by.is_none()).map(|i| (0, i)).collect();
+    while let Some((depth, item)) = open.pop() {
+        rows.push((depth, item));
+        open.extend(plan.iter().filter(|i| i.required_by.as_deref() == Some(&item.project_id)).map(|i| (depth + 1, i)));
+    }
+    for (depth, item) in rows {
+        let mut about = format!("{} · {} downloads", item.version.version_number, compact(item.downloads));
+        if item.little_vetted() {
+            about.push_str(" · new or little used");
+        }
+        let branch = if depth > 0 { "└ " } else { "" };
+        list = list.push(
+            container(
+                column![
+                    text(format!("{branch}{}", item.title)).size(14).color(theme::text()),
+                    text(about).size(11).color(theme::muted()),
+                ]
+                .spacing(2),
+            )
+            .padding(iced::Padding { left: 18.0 * depth as f32, ..Default::default() }),
+        );
+    }
+    let card = column![
+        text("Install these?").size(15).font(theme::bold()),
+        // Bounded, or a long list pushes the buttons off the card.
+        container(scrollable(list).height(iced::Shrink)).max_height(300),
+        text("Each file is checked against Modrinth's hash. That does not show a mod is safe: it can do anything the game can.")
+            .size(11)
+            .color(theme::muted()),
+        row![
+            button(text("Install").size(13)).padding([7, 13]).style(theme::primary_button).on_press(Message::InstallConfirm(true)),
+            button(text("Cancel").size(13)).padding([7, 13]).style(theme::ghost_button).on_press(Message::InstallConfirm(false)),
+        ]
+        .spacing(10),
+    ]
+    .spacing(12);
+    let card = container(card).padding(22).width(460).max_height(520).style(theme::panel);
+    iced::widget::opaque(
+        container(crate::lively::appear(card))
+            .width(Fill)
+            .height(Fill)
+            .center_x(Fill)
+            .center_y(Fill)
+            .style(theme::veil(0.72)),
+    )
 }
 
 /// Modal checklist of what goes into the exported pack.
@@ -832,6 +888,11 @@ fn result_row<'a>(
     {
         let label = if place == 0 { "INSTALLING…" } else { "QUEUED" };
         button(crate::lively::changed(label, text(label).size(11).font(theme::bold()).center()))
+            .width(104)
+            .padding([10, 0])
+            .style(theme::ghost_button)
+    } else if app.planning.iter().any(|(i, p)| *i == instance.id && *p == hit.project_id) {
+        button(text("CHECKING…").size(11).font(theme::bold()).center())
             .width(104)
             .padding([10, 0])
             .style(theme::ghost_button)
@@ -1609,7 +1670,7 @@ fn icon_or_placeholder<'a>(app: &'a App, project: &str, size: f32) -> Element<'a
 /// none), so a row is never a hole at its left edge.
 fn icon_or_initial<'a>(app: &'a App, project: &str, title: &str, size: f32) -> Element<'a, Message> {
     match app.icons.get(project) {
-        Some(handle) => crate::lively::appear(image(handle.clone()).width(size).height(size).border_radius(8.0)),
+        Some(handle) => crate::lively::appear(image(handle.clone()).width(size).height(size).border_radius(theme::radius(8.0))),
         None => container(
             text(title.chars().next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default())
                 .size(16)

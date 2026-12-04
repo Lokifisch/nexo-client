@@ -17,6 +17,11 @@
 //!
 //! The header is also the GCM additional data, so a tampered header fails the
 //! tag check rather than decrypting.
+//!
+//! Every save also writes `accounts.kc.dat`, the same layout with version byte
+//! 3, encrypted under the key the OS keyring holds for both programs (see
+//! [`crate::keychain`]). It is read only when the hardware-keyed file can't
+//! be, e.g. after a GPU or board swap changed the hardware key.
 
 use crate::auth::{Account, SkinModel};
 use crate::error::{Error, IoContext, Result};
@@ -28,6 +33,8 @@ use std::path::{Path, PathBuf};
 /// File marker and format version. The trailing byte must be bumped in both
 /// languages together for any breaking change.
 const HEADER: [u8; 8] = [b'N', b'E', b'X', b'O', b'A', b'C', b'C', 2];
+/// The keyring-keyed copy; must match `KEYCHAIN_HEADER` in `AccountStore.java`.
+const KEYCHAIN_HEADER: [u8; 8] = [b'N', b'E', b'X', b'O', b'A', b'C', b'C', 3];
 const NONCE_BYTES: usize = 12;
 
 /// Gson serialises Java record components by name, so these field names are
@@ -97,7 +104,12 @@ impl SharedStore {
     }
 
     pub fn exists(&self) -> bool {
-        self.path.exists()
+        self.path.exists() || self.keychain_path().exists()
+    }
+
+    /// `accounts.dat` -> `accounts.kc.dat`, the name `AccountStore.java` uses.
+    fn keychain_path(&self) -> PathBuf {
+        self.path.with_extension("kc.dat")
     }
 
     /// Reads and decrypts. An absent file is an empty store, not an error.
@@ -106,13 +118,33 @@ impl SharedStore {
     /// come from another machine, and silently treating it as empty would
     /// invite overwriting somebody's accounts.
     pub async fn load(&self) -> Result<Contents> {
-        if !self.path.exists() {
+        let keychain_path = self.keychain_path();
+        if !self.path.exists() && !keychain_path.exists() {
             return Ok(Contents::default());
         }
 
-        let raw = tokio::fs::read(&self.path).await.ctx(&self.path)?;
-        let plaintext = decrypt(&raw, &key()?)?;
-        let data: StoredData = serde_json::from_slice(&plaintext)?;
+        // The hardware file stays authoritative: older Mod builds write only
+        // that one, so it is the freshest.
+        let data = match read(&self.path, key(), &HEADER).await {
+            Ok(data) => data,
+            Err(primary) => {
+                let kc = keychain_key(&keychain_path).await;
+                match read(&keychain_path, kc, &KEYCHAIN_HEADER).await {
+                    Ok(data) => {
+                        if self.path.exists() {
+                            // The next save overwrites it; keep it in case only a probe misfired.
+                            let backup = self.path.with_extension("dat.bak");
+                            if let Err(err) = tokio::fs::copy(&self.path, &backup).await {
+                                tracing::error!(%err, "could not back up the account store");
+                            }
+                        }
+                        tracing::warn!("account store recovered from the keyring copy");
+                        data
+                    }
+                    Err(fallback) => return Err(if self.path.exists() { primary } else { fallback }),
+                }
+            }
+        };
 
         let mut offline = std::collections::HashSet::new();
         let mut accounts = Vec::new();
@@ -172,28 +204,76 @@ impl SharedStore {
         };
 
         let plaintext = serde_json::to_vec(&data)?;
-        let encrypted = encrypt(&plaintext, &key()?)?;
+        let hardware = key();
+        let keychain_path = self.keychain_path();
+        let keychain = keychain_key(&keychain_path).await;
+        // Without the hardware key an existing accounts.dat can't be updated, and
+        // writing only the copy would let that stale primary win the next load,
+        // bringing back signed-out accounts. Refuse, as before the keyring copy.
+        if hardware.is_err() && (keychain.is_err() || self.path.exists()) {
+            return hardware.map(|_| ());
+        }
 
         if let Some(parent) = self.path.parent() {
             tokio::fs::create_dir_all(parent).await.ctx(parent)?;
         }
-
-        // Write-then-rename: the game may be reading this file while the
-        // launcher writes it, and a torn read would look like corruption.
-        // The temp file is created 0600 *before* any bytes go in, under a
-        // unique name, so there is no window where tokens sit world-readable
-        // or where a pre-planted file/symlink at a fixed name gets written.
-        let temp = self
-            .path
-            .with_extension(format!("dat.{}.tmp", uuid::Uuid::new_v4().simple()));
-        write_private(&temp, encrypted).await?;
-        if let Err(err) = tokio::fs::rename(&temp, &self.path).await {
-            tokio::fs::remove_file(&temp).await.ok();
-            return Err(err).ctx(&self.path);
+        if let Ok(cipher) = &hardware {
+            write_atomic(&self.path, encrypt(&plaintext, cipher, &HEADER)?).await?;
         }
-
-        restrict(&self.path).await
+        match &keychain {
+            Ok(cipher) => {
+                write_atomic(&keychain_path, encrypt(&plaintext, cipher, &KEYCHAIN_HEADER)?).await?;
+            }
+            // The keyring can't be reached, so the copy can't be refreshed. Keeping it would
+            // leave a stale generation that a later fallback load could restore, bringing back
+            // signed-out accounts and dropping new ones. No copy is safer than an old one.
+            Err(_) if hardware.is_ok() && keychain_path.exists() => {
+                match tokio::fs::remove_file(&keychain_path).await {
+                    Ok(()) => tracing::warn!("removed the stale keyring copy: the keyring was unreachable on save"),
+                    Err(err) => tracing::error!(%err, "could not remove the stale keyring copy"),
+                }
+            }
+            Err(_) => {}
+        }
+        Ok(())
     }
+}
+
+async fn read(path: &Path, cipher: Result<Aes256Gcm>, header: &[u8; 8]) -> Result<StoredData> {
+    // Missing is checked first so it reports as missing, not as "no key".
+    let raw = tokio::fs::read(path).await.ctx(path)?;
+    let plaintext = decrypt(&raw, &cipher?, header)?;
+    Ok(serde_json::from_slice(&plaintext)?)
+}
+
+/// The keyring-held key shared with Nexo Mod. Tests use a fixed key so they
+/// never touch the developer's real keyring.
+async fn keychain_key(keychain_path: &Path) -> Result<Aes256Gcm> {
+    #[cfg(test)]
+    let raw = {
+        // A marker file next to the store stands in for a locked or missing keyring.
+        let down = keychain_path.with_file_name("keyring-down").exists();
+        (!down).then_some([7u8; 32])
+    };
+    #[cfg(not(test))]
+    let raw = crate::keychain::key(keychain_path).await;
+    let raw = raw.ok_or_else(|| Error::invalid("the OS keyring holds no account key"))?;
+    Ok(Aes256Gcm::new(&Key::<Aes256Gcm>::from(raw)))
+}
+
+/// Write-then-rename: the game may be reading this file while the launcher
+/// writes it, and a torn read would look like corruption. The temp file is
+/// created 0600 *before* any bytes go in, under a unique name, so there is no
+/// window where tokens sit world-readable or where a pre-planted file/symlink
+/// at a fixed name gets written.
+async fn write_atomic(path: &Path, encrypted: Vec<u8>) -> Result<()> {
+    let temp = path.with_extension(format!("dat.{}.tmp", uuid::Uuid::new_v4().simple()));
+    write_private(&temp, encrypted).await?;
+    if let Err(err) = tokio::fs::rename(&temp, path).await {
+        tokio::fs::remove_file(&temp).await.ok();
+        return Err(err).ctx(path);
+    }
+    restrict(path).await
 }
 
 /// This machine's key, or an error saying why there isn't one.
@@ -210,7 +290,7 @@ fn key() -> Result<Aes256Gcm> {
     Ok(Aes256Gcm::new(&key))
 }
 
-fn encrypt(plaintext: &[u8], cipher: &Aes256Gcm) -> Result<Vec<u8>> {
+fn encrypt(plaintext: &[u8], cipher: &Aes256Gcm, header: &[u8; 8]) -> Result<Vec<u8>> {
     // v4 UUIDs come from the OS CSPRNG, which is what a GCM nonce needs; only
     // uniqueness per key matters, and 12 of those 16 bytes give that.
     let random = uuid::Uuid::new_v4();
@@ -225,35 +305,35 @@ fn encrypt(plaintext: &[u8], cipher: &Aes256Gcm) -> Result<Vec<u8>> {
             &nonce,
             Payload {
                 msg: plaintext,
-                aad: &HEADER,
+                aad: header,
             },
         )
         .map_err(|_| Error::invalid("could not encrypt the account store"))?;
 
-    let mut out = Vec::with_capacity(HEADER.len() + NONCE_BYTES + ciphertext.len());
-    out.extend_from_slice(&HEADER);
+    let mut out = Vec::with_capacity(header.len() + NONCE_BYTES + ciphertext.len());
+    out.extend_from_slice(header);
     out.extend_from_slice(&nonce_bytes);
     out.extend_from_slice(&ciphertext);
     Ok(out)
 }
 
-fn decrypt(stored: &[u8], cipher: &Aes256Gcm) -> Result<Vec<u8>> {
-    if stored.len() < HEADER.len() + NONCE_BYTES || stored[..HEADER.len()] != HEADER {
+fn decrypt(stored: &[u8], cipher: &Aes256Gcm, header: &[u8; 8]) -> Result<Vec<u8>> {
+    if stored.len() < header.len() + NONCE_BYTES || stored[..header.len()] != header[..] {
         return Err(Error::invalid(
             "that is not a current-format Nexo account store",
         ));
     }
 
-    let nonce = Nonce::try_from(&stored[HEADER.len()..HEADER.len() + NONCE_BYTES])
+    let nonce = Nonce::try_from(&stored[header.len()..header.len() + NONCE_BYTES])
         .map_err(|_| Error::invalid("stored nonce was not 12 bytes"))?;
-    let ciphertext = &stored[HEADER.len() + NONCE_BYTES..];
+    let ciphertext = &stored[header.len() + NONCE_BYTES..];
 
     cipher
         .decrypt(
             &nonce,
             Payload {
                 msg: ciphertext,
-                aad: &HEADER,
+                aad: header,
             },
         )
         .map_err(|_| {
@@ -365,22 +445,22 @@ mod tests {
             return;
         };
 
-        let encrypted = encrypt(b"hello", &cipher).unwrap();
+        let encrypted = encrypt(b"hello", &cipher, &HEADER).unwrap();
         assert_eq!(&encrypted[..8], &HEADER);
         // Header, nonce, ciphertext, and a 16-byte tag.
         assert_eq!(encrypted.len(), 8 + 12 + 5 + 16);
 
-        assert_eq!(decrypt(&encrypted, &cipher).unwrap(), b"hello");
+        assert_eq!(decrypt(&encrypted, &cipher, &HEADER).unwrap(), b"hello");
     }
 
     #[test]
     fn a_tampered_header_fails_the_tag_check() {
         let Ok(cipher) = key() else { return };
 
-        let mut encrypted = encrypt(b"hello", &cipher).unwrap();
+        let mut encrypted = encrypt(b"hello", &cipher, &HEADER).unwrap();
         // Flip the version byte, which is also authenticated data.
         encrypted[7] = 3;
-        assert!(decrypt(&encrypted, &cipher).is_err());
+        assert!(decrypt(&encrypted, &cipher, &HEADER).is_err());
     }
 
     #[tokio::test]
@@ -432,6 +512,61 @@ mod tests {
         // An existing file is never reused.
         assert!(write_private(&path, b"x".to_vec()).await.is_err());
         std::fs::remove_file(&path).ok();
+    }
+
+    /// The hardware key can change under a user (GPU swap); the keyring copy
+    /// must then bring the accounts back, and the old file must be kept.
+    #[tokio::test]
+    async fn an_unreadable_primary_falls_back_to_the_keyring_copy() {
+        let dir = std::env::temp_dir().join(format!("nexo-kc-{}", uuid::Uuid::new_v4()));
+        let store = SharedStore::new(dir.join("accounts.dat"));
+        let contents = Contents {
+            accounts: vec![account("069a79f444e94726a5befca90e38aaf5", "Alpha")],
+            ..Contents::default()
+        };
+        store.save(&contents).await.unwrap();
+        assert!(dir.join("accounts.kc.dat").exists());
+
+        if store.path().exists() {
+            tokio::fs::write(store.path(), b"NEXOACC\x02 written by other hardware").await.unwrap();
+        }
+        let loaded = store.load().await.unwrap();
+        assert_eq!(loaded.accounts[0].username, "Alpha");
+        assert_eq!(store.path().exists(), dir.join("accounts.dat.bak").exists());
+
+        tokio::fs::remove_dir_all(&dir).await.ok();
+    }
+
+    /// A save that can't reach the keyring must not leave an old copy behind: a later
+    /// fallback load would restore it and bring back accounts that were signed out.
+    #[tokio::test]
+    async fn a_save_without_the_keyring_removes_the_stale_copy() {
+        if key().is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("nexo-stale-{}", uuid::Uuid::new_v4()));
+        let store = SharedStore::new(dir.join("accounts.dat"));
+        let two = Contents {
+            accounts: vec![
+                account("069a79f444e94726a5befca90e38aaf5", "Alpha"),
+                account("853c80ef3c3749fdaa49938b674adae6", "Beta"),
+            ],
+            ..Contents::default()
+        };
+        store.save(&two).await.unwrap();
+        assert!(dir.join("accounts.kc.dat").exists());
+
+        tokio::fs::write(dir.join("keyring-down"), b"").await.unwrap();
+        let one = Contents {
+            accounts: vec![account("069a79f444e94726a5befca90e38aaf5", "Alpha")],
+            ..Contents::default()
+        };
+        store.save(&one).await.unwrap();
+
+        assert!(!dir.join("accounts.kc.dat").exists(), "stale copy must be gone");
+        assert_eq!(store.load().await.unwrap().accounts.len(), 1);
+
+        tokio::fs::remove_dir_all(&dir).await.ok();
     }
 
     #[tokio::test]

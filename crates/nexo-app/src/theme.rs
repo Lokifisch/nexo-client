@@ -53,6 +53,32 @@ pub struct Palette {
     pub mint: Color,
     /// The fill of a primary button, under a dark label: see [`rainbow`].
     pub ramp: [Color; 4],
+    /// How round the corners are, as a percentage of the design's own radii:
+    /// 100 is the look the launcher ships with, 0 square. See [`radius`].
+    pub radius: u32,
+}
+
+/// Which side of the middle the page sits on. Decides how a custom theme's
+/// status colours are tuned, since a red that reads on near-black washes out on white.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Base {
+    #[default]
+    Dark,
+    Light,
+}
+
+impl Base {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+        }
+    }
+
+    /// The side a page with this text colour is on.
+    pub fn of(ink: Color, text: Color) -> Self {
+        if luminance(ink) > luminance(text) { Self::Light } else { Self::Dark }
+    }
 }
 
 /// Ten dark looks, the launcher's own first.
@@ -79,6 +105,7 @@ pub static PALETTES: [Palette; 10] = [
         // Lighter than the logo's #7b3cff in the second stop: dark button
         // labels cross this band, and #7b3cff only gives them ~3.7:1.
         ramp: [rgb(0xff, 0x3c, 0xac), rgb(0x9a, 0x6b, 0xff), rgb(0x22, 0xb8, 0xff), rgb(0x3c, 0xff, 0xb0)],
+        radius: 100,
     },
     Palette {
         name: "Matrix",
@@ -98,6 +125,7 @@ pub static PALETTES: [Palette; 10] = [
         violet: rgb(0x12, 0xb8, 0x5a),
         mint: rgb(0x3c, 0xff, 0xb0),
         ramp: [rgb(0xb6, 0xff, 0x3c), rgb(0x39, 0xff, 0x7a), rgb(0x14, 0xd9, 0x8a), rgb(0x7d, 0xff, 0xd0)],
+        radius: 100,
     },
     Palette {
         name: "Nether",
@@ -117,6 +145,7 @@ pub static PALETTES: [Palette; 10] = [
         violet: rgb(0xc8, 0x32, 0x1e),
         mint: rgb(0x7d, 0xff, 0x6a),
         ramp: [rgb(0xff, 0x4d, 0x3c), rgb(0xff, 0x7a, 0x2b), rgb(0xff, 0xae, 0x2b), rgb(0xff, 0xe0, 0x6a)],
+        radius: 100,
     },
     Palette {
         name: "End",
@@ -136,6 +165,7 @@ pub static PALETTES: [Palette; 10] = [
         violet: rgb(0x6a, 0x3c, 0xff),
         mint: rgb(0x5c, 0xff, 0xb0),
         ramp: [rgb(0xc7, 0x7d, 0xff), rgb(0x8f, 0x8b, 0xff), rgb(0x4f, 0xc3, 0xff), rgb(0x2e, 0xe6, 0xc5)],
+        radius: 100,
     },
     Palette {
         name: "Frost",
@@ -155,6 +185,7 @@ pub static PALETTES: [Palette; 10] = [
         violet: rgb(0x3c, 0x7b, 0xff),
         mint: rgb(0x5c, 0xff, 0xd6),
         ramp: [rgb(0xc6, 0xd8, 0xff), rgb(0x7d, 0xb9, 0xff), rgb(0x4f, 0xd3, 0xff), rgb(0x8f, 0xf5, 0xf0)],
+        radius: 100,
     },
     Palette {
         name: "Cherry",
@@ -174,6 +205,7 @@ pub static PALETTES: [Palette; 10] = [
         violet: rgb(0xd4, 0x5f, 0xa0),
         mint: rgb(0x7d, 0xff, 0xb8),
         ramp: [rgb(0xff, 0x5f, 0xa8), rgb(0xff, 0x8c, 0xc4), rgb(0xff, 0xb3, 0xd6), rgb(0xff, 0xd9, 0xb0)],
+        radius: 100,
     },
     Palette {
         name: "Nebula Voxels",
@@ -193,6 +225,7 @@ pub static PALETTES: [Palette; 10] = [
         violet: rgb(0xad, 0x8c, 0xff),
         mint: rgb(0x5c, 0xff, 0xc8),
         ramp: [rgb(0xff, 0x6a, 0xd5), rgb(0xc7, 0x74, 0xe8), rgb(0xad, 0x8c, 0xff), rgb(0x87, 0xb5, 0xff)],
+        radius: 100,
     },
     Palette {
         name: "Nebula Lightning",
@@ -212,6 +245,7 @@ pub static PALETTES: [Palette; 10] = [
         violet: rgb(0x6c, 0x7b, 0xff),
         mint: rgb(0x5c, 0xff, 0xd0),
         ramp: [rgb(0xe2, 0x7b, 0xff), rgb(0xa7, 0x8b, 0xff), rgb(0x7f, 0xb2, 0xff), rgb(0xd6, 0xe8, 0xff)],
+        radius: 100,
     },
     Palette {
         name: "Nebula Grid",
@@ -231,6 +265,7 @@ pub static PALETTES: [Palette; 10] = [
         violet: rgb(0x8f, 0x6b, 0xff),
         mint: rgb(0x4d, 0xff, 0xc0),
         ramp: [rgb(0xff, 0x4f, 0xd8), rgb(0xc5, 0x6b, 0xff), rgb(0x6f, 0x9d, 0xff), rgb(0x2b, 0xe7, 0xff)],
+        radius: 100,
     },
     Palette {
         name: "Liquid Chrome",
@@ -250,6 +285,7 @@ pub static PALETTES: [Palette; 10] = [
         violet: rgb(0x8b, 0x94, 0x9e),
         mint: rgb(0x6f, 0xe3, 0xb8),
         ramp: [rgb(0xf5, 0xf7, 0xfa), rgb(0xae, 0xb6, 0xbf), rgb(0xe4, 0xe8, 0xed), rgb(0x8d, 0x96, 0xa0)],
+        radius: 100,
     },
 ];
 
@@ -311,23 +347,47 @@ pub struct Custom {
     pub effect: Effect,
     /// In the order of [`Custom::SLOTS`].
     pub colors: [Color; 7],
+    pub base: Base,
+    /// [`Palette::radius`].
+    pub radius: u32,
 }
 
 impl Custom {
     pub const SLOTS: [&'static str; 7] =
         ["Background", "Text", "Accent", "Gradient 1", "Gradient 2", "Gradient 3", "Gradient 4"];
+    /// What the corner slider allows, in percent.
+    pub const RADIUS: std::ops::RangeInclusive<u32> = 0..=200;
 
     /// A copy of an existing look, as the starting point for a new theme.
     pub fn from_palette(name: String, effect: Effect, p: &Palette) -> Self {
         let [a, b, c, d] = p.ramp;
-        Self { name, effect, colors: [p.ink, p.text, p.accent, a, b, c, d] }
+        Self { name, effect, colors: [p.ink, p.text, p.accent, a, b, c, d], base: Base::of(p.ink, p.text), radius: p.radius }
+    }
+
+    /// Switches to the other kind of page. A page on the wrong side swaps places
+    /// with the text, and the accent and gradient move until they can be read on
+    /// it, so the switch gives something usable rather than white-on-white.
+    pub fn set_base(&mut self, base: Base) {
+        self.base = base;
+        if Base::of(self.colors[0], self.colors[1]) != base {
+            self.colors.swap(0, 1);
+        }
+        let ink = self.colors[0];
+        for color in &mut self.colors[2..] {
+            *color = legible_on(*color, ink, 3.0);
+        }
     }
 
     pub fn palette(&self) -> Palette {
         let [ink, text, accent, a, b, c, d] = self.colors;
         // The same steps from page to text that the Nexo palette takes, so this
-        // works from either direction. A light page is allowed, though the fixed
-        // status colours are made for dark ones: `problems` says so.
+        // works from either direction. Meanings, not decoration: red stays danger
+        // in every custom theme, in the shade that reads on this kind of page.
+        // Muted text sits further along on a light page, where the same step is paler to the eye.
+        let (danger, amber, mint, muted) = match self.base {
+            Base::Dark => (PALETTES[0].danger, PALETTES[0].amber, PALETTES[0].mint, 0.556),
+            Base::Light => (rgb(0xc0, 0x1c, 0x3c), rgb(0x8a, 0x52, 0x00), rgb(0x00, 0x6e, 0x4a), 0.7),
+        };
         let step = |amount| blend(ink, text, amount);
         Palette {
             name: "",
@@ -339,15 +399,15 @@ impl Custom {
             line: step(0.082),
             control: step(0.108),
             text,
-            muted: step(0.556),
-            // Meanings, not decoration: red stays danger in every custom theme.
-            danger: PALETTES[0].danger,
-            amber: PALETTES[0].amber,
+            muted: step(muted),
+            danger,
+            amber,
             accent,
             magenta: a,
             violet: b,
-            mint: PALETTES[0].mint,
+            mint,
             ramp: [a, b, c, d],
+            radius: self.radius,
         }
     }
 
@@ -362,7 +422,7 @@ impl Custom {
         if contrast(accent, ink) < 3.0 {
             problems.push("The accent barely shows against the background.");
         }
-        let status = &PALETTES[0];
+        let status = self.palette();
         if [status.danger, status.amber, status.mint].iter().any(|&color| contrast(color, ink) < 3.0) {
             problems.push("Warnings and status colours are hard to read on this background.");
         }
@@ -371,6 +431,13 @@ impl Custom {
         }
         problems
     }
+}
+
+/// `color`, moved toward white on a dark `ground` or black on a light one until
+/// it has `min` contrast against it. Unchanged if it already does.
+fn legible_on(color: Color, ground: Color, min: f32) -> Color {
+    let toward = if luminance(ground) > 0.18 { Color::BLACK } else { Color::WHITE };
+    (0..=10).map(|step| blend(color, toward, step as f32 / 10.0)).find(|&moved| contrast(moved, ground) >= min).unwrap_or(toward)
 }
 
 fn luminance(c: Color) -> f32 {
@@ -432,10 +499,20 @@ pub fn color_track(stops: Vec<Color>) -> impl Fn(&Theme) -> container::Style {
             .fold(gradient::Linear::new(angle::RIGHT), |ramp, (i, &stop)| ramp.add_stop(i as f32 / last, stop));
         container::Style {
             background: Some(Background::from(ramp)),
-            border: Border { radius: 4.0.into(), width: 1.0, color: control() },
+            border: Border { radius: radius(4.0).into(), width: 1.0, color: control() },
             ..Default::default()
         }
     }
+}
+
+/// A corner radius: the design's own `base`, scaled by the theme's roundness.
+/// Pills and circles (50 and up) stay round whatever the setting.
+pub fn radius(base: f32) -> f32 {
+    scaled(base, palette().radius)
+}
+
+fn scaled(base: f32, percent: u32) -> f32 {
+    if base >= 50.0 { base } else { base * percent as f32 / 100.0 }
 }
 
 pub fn ink() -> Color { palette().ink }
@@ -551,7 +628,7 @@ fn ramp_of(palette: &Palette) -> Background {
 pub fn swatch(palette: Palette) -> impl Fn(&Theme) -> container::Style {
     move |_theme| container::Style {
         background: Some(ramp_of(&palette)),
-        border: Border { radius: 6.0.into(), ..Default::default() },
+        border: Border { radius: radius(6.0).into(), ..Default::default() },
         ..Default::default()
     }
 }
@@ -560,7 +637,7 @@ pub fn swatch(palette: Palette) -> impl Fn(&Theme) -> container::Style {
 pub fn swatch_ground(palette: Palette) -> impl Fn(&Theme) -> container::Style {
     move |_theme| container::Style {
         background: Some(Background::Color(palette.ink)),
-        border: Border { radius: 8.0.into(), width: 1.0, color: palette.line },
+        border: Border { radius: radius(8.0).into(), width: 1.0, color: palette.line },
         ..Default::default()
     }
 }
@@ -579,7 +656,7 @@ fn filled(theme: &Theme, status: button::Status, glow: f32) -> button::Style {
                 background: Some(Background::Color(field())),
                 text_color: alpha(muted(), 0.6),
                 border: Border {
-                    radius: 8.0.into(),
+                    radius: radius(8.0).into(),
                     width: 1.0,
                     color: control(),
                 },
@@ -592,7 +669,7 @@ fn filled(theme: &Theme, status: button::Status, glow: f32) -> button::Style {
         background: Some(rainbow(theme)),
         text_color: ink(),
         border: Border {
-            radius: 8.0.into(),
+            radius: radius(8.0).into(),
             ..Default::default()
         },
         shadow: halo(alpha(accent_of(theme), 0.5), blur * glow),
@@ -619,7 +696,7 @@ fn outline(tone: Option<Color>, theme: &Theme, status: button::Status) -> button
             _ => tone.unwrap_or(text()),
         },
         border: Border {
-            radius: 8.0.into(),
+            radius: radius(8.0).into(),
             width: 1.0,
             color: line,
         },
@@ -687,7 +764,7 @@ pub fn lit_button(theme: &Theme, status: button::Status) -> button::Style {
         background: Some(Background::Color(blend(ink(), accent, fill))),
         text_color: text(),
         border: Border {
-            radius: 8.0.into(),
+            radius: radius(8.0).into(),
             width: 1.0,
             color: accent,
         },
@@ -709,7 +786,7 @@ pub fn nav_highlight(theme: &Theme) -> container::Style {
     container::Style {
         background: Some(Background::Color(blend(surface(), accent, 0.16))),
         border: Border {
-            radius: 8.0.into(),
+            radius: radius(8.0).into(),
             width: 1.0,
             color: accent,
         },
@@ -739,7 +816,7 @@ pub fn nav_button(selected: bool, hover: f32) -> impl Fn(&Theme, button::Status)
                 background: None,
                 text_color: accent,
                 border: Border {
-                    radius: 8.0.into(),
+                    radius: radius(8.0).into(),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -750,7 +827,7 @@ pub fn nav_button(selected: bool, hover: f32) -> impl Fn(&Theme, button::Status)
             background: Some(Background::Color(alpha(field(), hover))),
             text_color: blend(muted(), text(), hover),
             border: Border {
-                radius: 8.0.into(),
+                radius: radius(8.0).into(),
                 ..Default::default()
             },
             ..Default::default()
@@ -823,7 +900,7 @@ pub fn tile(theme: &Theme, status: button::Status) -> button::Style {
         })),
         text_color: text(),
         border: Border {
-            radius: 10.0.into(),
+            radius: radius(10.0).into(),
             width: 1.0,
             color: alpha(if hovered { accent_of(theme) } else { muted() }, 0.35),
         },
@@ -842,7 +919,7 @@ pub fn selected_tile(_theme: &Theme, _status: button::Status) -> button::Style {
         background: Some(Background::Color(blend(ink(), mint(), 0.1))),
         text_color: text(),
         border: Border {
-            radius: 10.0.into(),
+            radius: radius(10.0).into(),
             width: 1.0,
             color: mint(),
         },
@@ -882,7 +959,7 @@ pub fn tab_button(amount: f32) -> impl Fn(&Theme, button::Status) -> button::Sty
             border: Border {
                 // Square at the bottom so the button sits flush on its
                 // underline instead of floating above a detached bar.
-                radius: border::Radius::default().top(6.0),
+                radius: border::Radius::default().top(radius(6.0)),
                 ..Default::default()
             },
             shadow: Shadow::default(),
@@ -951,7 +1028,7 @@ pub fn row_button(selected: bool) -> impl Fn(&Theme, button::Status) -> button::
             })),
             text_color: if selected { text() } else { muted() },
             border: Border {
-                radius: 8.0.into(),
+                radius: radius(8.0).into(),
                 width: if selected { 1.0 } else { 0.0 },
                 color: alpha(accent_of(theme), 0.55),
             },
@@ -969,7 +1046,7 @@ pub fn well(_theme: &Theme) -> container::Style {
     container::Style {
         background: Some(Background::Color(ink())),
         border: Border {
-            radius: 10.0.into(),
+            radius: radius(10.0).into(),
             width: 1.0,
             color: alpha(muted(), 0.15),
         },
@@ -984,7 +1061,7 @@ pub fn card(_theme: &Theme) -> container::Style {
     container::Style {
         background: Some(Background::Color(raised())),
         border: Border {
-            radius: 10.0.into(),
+            radius: radius(10.0).into(),
             width: 1.0,
             color: line(),
         },
@@ -1022,7 +1099,7 @@ pub fn check(theme: &Theme, status: checkbox::Status) -> checkbox::Style {
         },
         icon_color: ink(),
         border: Border {
-            radius: 4.0.into(),
+            radius: radius(4.0).into(),
             width: 1.0,
             color: match (checked, hovered) {
                 (true, _) => alpha(accent_of(theme), dim),
@@ -1046,7 +1123,7 @@ pub fn initial_tile(running: bool) -> impl Fn(&Theme) -> container::Style {
         }),
         text_color: Some(if running { ink() } else { text() }),
         border: Border {
-            radius: 8.0.into(),
+            radius: radius(8.0).into(),
             ..Default::default()
         },
         ..Default::default()
@@ -1061,7 +1138,7 @@ pub fn tag(lit: bool) -> impl Fn(&Theme) -> container::Style {
         background: Some(Background::Color(if lit { alpha(mint(), 0.14) } else { line() })),
         text_color: Some(if lit { mint() } else { muted() }),
         border: Border {
-            radius: 4.0.into(),
+            radius: radius(4.0).into(),
             ..Default::default()
         },
         ..Default::default()
@@ -1091,7 +1168,7 @@ pub fn tooltip(_theme: &Theme) -> container::Style {
         background: Some(Background::Color(raised())),
         text_color: Some(text()),
         border: Border {
-            radius: 6.0.into(),
+            radius: radius(6.0).into(),
             width: 1.0,
             color: control(),
         },
@@ -1119,7 +1196,7 @@ pub fn banner(is_error: bool) -> impl Fn(&Theme) -> container::Style {
         container::Style {
             background: Some(Background::Color(alpha(accent, 0.12))),
             border: Border {
-                radius: 10.0.into(),
+                radius: radius(10.0).into(),
                 width: 1.0,
                 color: alpha(accent, 0.45),
             },
@@ -1134,7 +1211,7 @@ pub fn highlight(theme: &Theme) -> container::Style {
     container::Style {
         background: Some(Background::Color(alpha(accent_of(theme), 0.12))),
         border: Border {
-            radius: 12.0.into(),
+            radius: radius(12.0).into(),
             width: 1.0,
             color: alpha(accent_of(theme), 0.5),
         },
@@ -1152,7 +1229,7 @@ pub fn input(theme: &Theme, status: text_input::Status) -> text_input::Style {
     text_input::Style {
         background: Background::Color(field()),
         border: Border {
-            radius: 8.0.into(),
+            radius: radius(8.0).into(),
             width: 1.0,
             color: border_color,
         },
@@ -1230,7 +1307,7 @@ pub fn bare_slider(_theme: &Theme, status: slider::Status) -> slider::Style {
 pub fn fill(color: Color) -> impl Fn(&Theme) -> container::Style {
     move |_theme| container::Style {
         background: Some(Background::Color(color)),
-        border: Border { radius: 3.0.into(), ..Default::default() },
+        border: Border { radius: radius(3.0).into(), ..Default::default() },
         ..Default::default()
     }
 }
@@ -1240,7 +1317,7 @@ pub fn fill(color: Color) -> impl Fn(&Theme) -> container::Style {
 pub fn callout(color: Color) -> impl Fn(&Theme) -> container::Style {
     move |_theme| container::Style {
         background: Some(Background::Color(alpha(color, 0.12))),
-        border: Border { radius: 10.0.into(), width: 1.0, color: alpha(color, 0.45) },
+        border: Border { radius: radius(10.0).into(), width: 1.0, color: alpha(color, 0.45) },
         text_color: Some(color),
         ..Default::default()
     }
@@ -1308,6 +1385,42 @@ mod tests {
             }
             assert!(custom.problems().is_empty(), "{}: {:?}", p.name, custom.problems());
         }
+    }
+
+    /// Switching a theme to Light has to hand back something readable, whatever it started as.
+    #[test]
+    fn a_light_base_is_readable() {
+        for p in &PALETTES {
+            let mut custom = Custom::from_palette("x".into(), p.effect, p);
+            assert_eq!(custom.base, Base::Dark, "{}", p.name);
+            custom.set_base(Base::Light);
+            assert_eq!(Base::of(custom.colors[0], custom.colors[1]), Base::Light, "{}: page is light", p.name);
+            let light = custom.palette();
+            for ground in [light.ink, light.surface, light.raised, light.field] {
+                assert!(contrast(light.text, ground) >= 7.0, "{}: text", p.name);
+                assert!(contrast(light.muted, ground) >= 4.5, "{}: muted", p.name);
+                assert!(contrast(light.danger, ground) >= 4.5, "{}: danger", p.name);
+                assert!(contrast(light.amber, ground) >= 4.5, "{}: amber", p.name);
+                assert!(contrast(light.mint, ground) >= 4.5, "{}: mint", p.name);
+            }
+            assert!(custom.problems().is_empty(), "{}: {:?}", p.name, custom.problems());
+            // And back again.
+            custom.set_base(Base::Dark);
+            assert_eq!(Base::of(custom.colors[0], custom.colors[1]), Base::Dark, "{}", p.name);
+            assert!(custom.problems().is_empty(), "{}: {:?}", p.name, custom.problems());
+        }
+    }
+
+    #[test]
+    fn corners_scale_but_pills_stay_round() {
+        for (percent, card) in [(100, 8.0), (0, 0.0), (200, 16.0), (50, 4.0)] {
+            assert_eq!(scaled(8.0, percent), card, "{percent}%");
+            assert_eq!(scaled(100.0, percent), 100.0, "a pill at {percent}%");
+        }
+        let mut custom = Custom::from_palette("x".into(), Effect::Off, &PALETTES[0]);
+        custom.radius = 150;
+        assert_eq!(custom.palette().radius, 150);
+        assert!(PALETTES.iter().all(|p| p.radius == 100), "built-in looks keep their corners");
     }
 
     #[test]

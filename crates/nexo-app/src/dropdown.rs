@@ -511,7 +511,7 @@ impl<T: ToString + Clone, M> overlay::Overlay<M, Theme, Renderer> for List<'_, T
         renderer.fill_quad(
             renderer::Quad {
                 bounds: shown,
-                border: Border { radius: 10.0.into(), width: 1.0, color: faded(theme::control(), amount) },
+                border: Border { radius: theme::radius(10.0).into(), width: 1.0, color: faded(theme::control(), amount) },
                 ..Default::default()
             },
             // Solid well before the rows arrive, so nothing behind shows through them.
@@ -532,7 +532,7 @@ impl<T: ToString + Clone, M> overlay::Overlay<M, Theme, Renderer> for List<'_, T
                         width: bounds.width - INSET * 2.0,
                         height: self.row,
                     },
-                    border: Border { radius: 6.0.into(), ..Default::default() },
+                    border: Border { radius: theme::radius(6.0).into(), ..Default::default() },
                     ..Default::default()
                 },
                 Background::Color(faded(accent, 0.2 * amount)),

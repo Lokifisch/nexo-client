@@ -170,6 +170,11 @@ fn serialize(selected: usize, effect: Effect, customs: &[Custom], particles: Tun
         let colors: Vec<String> = custom.colors.iter().map(|&color| theme::to_hex(color)).collect();
         out += &format!("custom={}|{}|{}\n", custom.effect.label(), colors.join("|"), custom.name);
     }
+    // Beside the `custom=` lines rather than in them, so a file from before these
+    // existed still reads, and an older launcher reading this one ignores them.
+    for (at, custom) in customs.iter().enumerate() {
+        out += &format!("base={at}:{}\nradius={at}:{}\n", custom.base.label().to_lowercase(), custom.radius);
+    }
     out
 }
 
@@ -185,14 +190,34 @@ fn parse_custom(line: &str) -> Option<Custom> {
     for color in &mut colors {
         *color = theme::from_hex(parts.next()?)?;
     }
-    Some(Custom { name: clean_name(parts.next()?), effect, colors })
+    // What an older file leaves unsaid: the page decides the base, the corners stay as shipped.
+    Some(Custom { name: clean_name(parts.next()?), effect, colors, base: theme::Base::of(colors[0], colors[1]), radius: 100 })
 }
 
 fn parse(contents: &str) -> Saved {
     let values = |key: &'static str| {
         contents.lines().filter_map(move |line| line.strip_prefix(key)?.strip_prefix('='))
     };
-    let customs: Vec<Custom> = values("custom").filter_map(parse_custom).collect();
+    let mut customs: Vec<Custom> = values("custom").filter_map(parse_custom).collect();
+    // `<position of the custom theme>:<value>`; a line for a theme that isn't there is ignored.
+    let per_theme = |key: &'static str| {
+        values(key).filter_map(|line| {
+            let (at, value) = line.split_once(':')?;
+            Some((at.parse::<usize>().ok()?, value))
+        })
+    };
+    for (at, value) in per_theme("base") {
+        match (customs.get_mut(at), value) {
+            (Some(custom), "dark") => custom.base = theme::Base::Dark,
+            (Some(custom), "light") => custom.base = theme::Base::Light,
+            _ => {}
+        }
+    }
+    for (at, value) in per_theme("radius") {
+        if let (Some(custom), Ok(percent)) = (customs.get_mut(at), value.parse::<u32>()) {
+            custom.radius = percent.clamp(*Custom::RADIUS.start(), *Custom::RADIUS.end());
+        }
+    }
     let selected = values("theme")
         .next()
         .and_then(|name| match name.strip_prefix("custom:") {
@@ -385,6 +410,9 @@ pub enum Msg {
     Saturation(u32),
     Brightness(u32),
     Hex(String),
+    /// Corner roundness of the custom theme, in percent.
+    Radius(u32),
+    Base(theme::Base),
     /// A game has been up for [`GAME_SURVIVED_AFTER`].
     AfterLaunchDue(String),
     JavaRefused(String),
@@ -654,6 +682,21 @@ pub fn update(app: &mut App, msg: Msg) -> Task<Message> {
             save(app);
         }
         Msg::Slot(slot) => app.theme_editor = Editor::of(slot, app.custom_themes[at].colors[slot]),
+        Msg::Radius(percent) => {
+            app.custom_themes[at].radius = percent.clamp(*Custom::RADIUS.start(), *Custom::RADIUS.end());
+            theme::apply(theme::selected(), app.custom_themes[at].palette());
+            return save_soon(app);
+        }
+        Msg::Base(base) => {
+            if app.custom_themes[at].base != base {
+                app.custom_themes[at].set_base(base);
+                theme::apply(theme::selected(), app.custom_themes[at].palette());
+                // The colours may have moved under the editor.
+                let slot = app.theme_editor.slot;
+                app.theme_editor = Editor::of(slot, app.custom_themes[at].colors[slot]);
+                save(app);
+            }
+        }
         Msg::Hex(hex) => {
             app.theme_editor.hex = hex;
             if let Some(color) = theme::from_hex(&app.theme_editor.hex) {
@@ -835,6 +878,25 @@ fn editor<'a>(app: &'a App, at: usize) -> Element<'a, Message> {
         ]
         .spacing(10)
         .align_y(iced::Center),
+        row![
+            text("Base").size(13).color(theme::muted()).width(84),
+            row([theme::Base::Dark, theme::Base::Light].map(|base| {
+                button(text(base.label()).size(12))
+                    .padding([6, 12])
+                    .style(theme::nav_chip(custom.base == base))
+                    .on_press(Message::ThemeEditor(Msg::Base(base)))
+                    .into()
+            }))
+            .spacing(6),
+        ]
+        .spacing(10)
+        .align_y(iced::Center),
+        row![
+            text("Corners").size(13).color(theme::muted()).width(84),
+            number_slider(Custom::RADIUS, 10, custom.radius, format!("{}%", custom.radius), Msg::Radius),
+        ]
+        .spacing(10)
+        .align_y(iced::Center),
     ]
     .spacing(12);
 
@@ -887,6 +949,50 @@ fn number_slider<'a>(
     .spacing(10)
     .align_y(iced::Center)
     .into()
+}
+
+/// "1.4 GB", "230 MB", "12 KB": binary units under the names people know.
+pub fn format_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit < 2 || value >= 100.0 { format!("{value:.0} {}", UNITS[unit]) } else { format!("{value:.1} {}", UNITS[unit]) }
+}
+
+/// What each instance takes on disk, biggest first. Libraries and assets are
+/// shared between instances, so they aren't in these numbers.
+fn storage_view(app: &App) -> Element<'_, Message> {
+    let mut sized: Vec<(&str, u64)> =
+        app.instances.iter().filter_map(|i| Some((i.name.as_str(), *app.instance_sizes.get(&i.id)?))).collect();
+    sized.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let most = sized.first().map_or(0, |s| s.1);
+    let total: u64 = sized.iter().map(|s| s.1).sum();
+
+    let mut list = column![
+        heading("Storage"),
+        text("Disk used by each instance, worlds and mods included. Libraries and game files are shared and not counted.")
+            .size(13)
+            .color(theme::muted()),
+        Space::new().height(4),
+    ]
+    .spacing(10);
+    if app.instances.is_empty() {
+        list = list.push(text("No instances yet.").size(13).color(theme::muted()));
+    } else if sized.is_empty() {
+        list = list.push(text("Measuring…").size(13).color(theme::muted()));
+    }
+    for (name, bytes) in sized {
+        let share = if most == 0 { 0.0 } else { bytes as f32 / most as f32 };
+        list = list.push(super::stats::bar(name.to_string(), share, format_size(bytes), 180.0));
+    }
+    if total > 0 {
+        list = list.push(text(format!("{} in all", format_size(total))).size(13).color(theme::text()));
+    }
+    list.into()
 }
 
 fn games_view(app: &App) -> Element<'_, Message> {
@@ -971,6 +1077,8 @@ fn games_view(app: &App) -> Element<'_, Message> {
             "Happens once the game has stayed up for a few seconds. After Close, reopening the launcher won't show that game as running. Close minimises instead while a server or install is running.",
             row(after).spacing(6),
         ),
+        Space::new().height(8),
+        storage_view(app),
     ]
     .spacing(12)
     .into()
@@ -1102,7 +1210,10 @@ mod tests {
 
     #[test]
     fn reads_what_it_writes() {
-        let customs = vec![custom("One"), custom("pipes | are | fine")];
+        let customs = vec![
+            Custom { radius: 0, ..custom("One") },
+            Custom { base: theme::Base::Light, radius: 170, ..custom("pipes | are | fine") },
+        ];
         for selected in [0, 5, PALETTES.len(), PALETTES.len() + 1] {
             for effect in Effect::ALL {
                 let particles = Tuning { amount: 40, speed: 150 };
@@ -1110,6 +1221,22 @@ mod tests {
                 assert_eq!(saved, Saved { selected, effect: Some(effect), customs: customs.clone(), particles, reduce_motion: true });
             }
         }
+    }
+
+    /// A file from before `base=` and `radius=` existed must still load, as the look it always had.
+    #[test]
+    fn old_files_load_with_the_old_look() {
+        let old = "theme=custom:1\nbackground=Snow\nparticle_amount=100\nparticle_speed=100\nreduce_motion=false\n\
+                   custom=Snow|#0a0a0d|#f2f2f5|#b14cff|#ff3cac|#9a6bff|#22b8ff|#3cffb0|Dark one\n\
+                   custom=Snow|#f6f6f8|#1a1a22|#6a1fd0|#b0166f|#5b33c8|#0b6da8|#0a7a54|Light one\nfont=modern\n";
+        let saved = parse(old);
+        assert_eq!(saved.selected, PALETTES.len() + 1);
+        assert_eq!(saved.customs.iter().map(|c| (c.base, c.radius)).collect::<Vec<_>>(), [(theme::Base::Dark, 100), (theme::Base::Light, 100)]);
+        assert_eq!(Typeface::parse(old), Typeface::Modern, "the font line is untouched by the new ones");
+        // Nonsense in the new lines costs only those lines.
+        let odd = parse(&format!("{old}radius=0:999\nradius=1:x\nradius=9:50\nbase=0:neon\nbase=x:light\nbase=1:dark\n"));
+        assert_eq!(odd.customs[0].radius, *Custom::RADIUS.end());
+        assert_eq!((odd.customs[0].base, odd.customs[1].radius, odd.customs[1].base), (theme::Base::Dark, 100, theme::Base::Dark));
     }
 
     #[test]
@@ -1140,6 +1267,17 @@ mod tests {
         assert_eq!(family_name(MONOCRAFT_BOLD).as_deref(), Some("Monocraft"));
         assert_eq!(family_name(GALACTIC).as_deref(), Some("Standard Galactic Alphabet"));
         assert_eq!(family_name(b"not a font"), None);
+    }
+
+    #[test]
+    fn sizes() {
+        assert_eq!(format_size(0), "0 B");
+        assert_eq!(format_size(900), "900 B");
+        assert_eq!(format_size(12 * 1024), "12 KB");
+        assert_eq!(format_size(230 * 1024 * 1024), "230 MB");
+        assert_eq!(format_size(1536 * 1024 * 1024), "1.5 GB");
+        assert_eq!(format_size(250 * 1024 * 1024 * 1024), "250 GB");
+        assert_eq!(format_size(5000 * 1024 * 1024 * 1024), "5000 GB", "no unit past GB");
     }
 
     #[test]

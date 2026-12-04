@@ -67,6 +67,24 @@ impl Modrinth {
 
     /// Versions of one project, newest first, filtered to a loader and game
     /// version.
+    /// Which project a version belongs to.
+    pub async fn version_project(&self, version_id: &str) -> Result<String> {
+        #[derive(serde::Deserialize)]
+        struct Of {
+            project_id: String,
+        }
+        if !version_id.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return Err(Error::invalid("unexpected version id"));
+        }
+        let response = self
+            .http
+            .get(format!("{API_BASE}/version/{version_id}"))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(response.json::<Of>().await?.project_id)
+    }
+
     pub async fn versions(
         &self,
         project_id: &str,
@@ -148,16 +166,7 @@ impl Modrinth {
             .bytes()
             .await?;
 
-        if let Some(expected) = &file.hashes.sha1 {
-            let actual = crate::util::sha1_hex(&bytes);
-            if &actual != expected {
-                return Err(Error::invalid(format!(
-                    "downloaded {} is corrupt (sha1 {actual}, expected {expected})",
-                    file.filename
-                )));
-            }
-        }
-
+        file.verify(&bytes)?;
         Ok(bytes.to_vec())
     }
 }
@@ -297,6 +306,24 @@ pub struct Project {
     pub loaders: Vec<String>,
 }
 
+/// Days since 1970 of an RFC 3339 date such as `2026-12-04T10:00:00Z`.
+fn epoch_day(date: &str) -> Option<i64> {
+    let mut parts = date.get(..10)?.split('-').map(|p| p.parse::<i64>().ok());
+    let (y, m, d) = (parts.next()??, parts.next()??, parts.next()??);
+    let y = if m <= 2 { y - 1 } else { y };
+    let (era, yoe) = (y.div_euclid(400), y.rem_euclid(400));
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
+    Some(era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468)
+}
+
+/// Whether a file is little used or only days old, and so has had few eyes on it.
+pub fn little_vetted(downloads: u64, published: &str) -> bool {
+    let today = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| (d.as_secs() / 86_400) as i64);
+    downloads < 5_000 || epoch_day(published).is_none_or(|day| today - day < 7)
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Version {
     pub id: String,
@@ -342,6 +369,24 @@ pub struct VersionFile {
     #[serde(default)]
     pub size: u64,
     pub hashes: FileHashes,
+}
+
+impl VersionFile {
+    /// SHA-512 where Modrinth gives one, else SHA-1; a file with neither is refused. This
+    /// catches a damaged or swapped download, not a mod that was uploaded malicious.
+    fn verify(&self, bytes: &[u8]) -> Result<()> {
+        let (expected, actual) = match (&self.hashes.sha512, &self.hashes.sha1) {
+            (Some(expected), _) => (expected, crate::util::sha512_hex(bytes)),
+            (None, Some(expected)) => (expected, crate::util::sha1_hex(bytes)),
+            (None, None) => {
+                return Err(Error::invalid(format!("{} comes without a hash", self.filename)));
+            }
+        };
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(Error::invalid(format!("downloaded {} does not match its hash", self.filename)));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -391,5 +436,35 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(query.facets(), "");
+    }
+}
+
+#[cfg(test)]
+mod safety_tests {
+    use super::*;
+
+    #[test]
+    fn hashes_are_required_and_sha512_wins() {
+        let mut file = VersionFile {
+            url: String::new(),
+            filename: "a.jar".into(),
+            primary: true,
+            size: 0,
+            hashes: FileHashes { sha1: Some(crate::util::sha1_hex(b"a")), sha512: Some("00".into()) },
+        };
+        assert!(file.verify(b"a").is_err(), "a wrong sha512 is not rescued by sha1");
+        file.hashes.sha512 = Some(crate::util::sha512_hex(b"a"));
+        assert!(file.verify(b"a").is_ok());
+        file.hashes = FileHashes { sha1: None, sha512: None };
+        assert!(file.verify(b"a").is_err());
+    }
+
+    #[test]
+    fn dates_and_risk() {
+        assert_eq!(epoch_day("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(epoch_day("2000-03-01"), Some(11_017));
+        assert!(little_vetted(10, "2000-01-01"));
+        assert!(!little_vetted(1_000_000, "2000-01-01"));
+        assert!(little_vetted(1_000_000, "not a date"));
     }
 }

@@ -193,13 +193,17 @@ fn card<'a>(app: &'a App, instance: &'a Instance) -> Element<'a, Message> {
     .style(theme::bare_button)
     .on_press(Message::OpenInstance(instance.id.clone()));
 
-    let stats = row![
+    let mut stats = row![
         text(if mods == 1 { "1 mod".to_string() } else { format!("{mods} mods") })
             .size(12)
             .color(theme::muted()),
         text(played).size(12).color(theme::muted()),
     ]
     .spacing(22);
+    // Measured when the page opens, so absent for a moment rather than shown as 0.
+    if let Some(&bytes) = app.instance_sizes.get(&instance.id) {
+        stats = stats.push(text(super::settings::format_size(bytes)).size(12).color(theme::muted()));
+    }
 
     // Play becomes Stop while the game is up, mirroring the details screen so
     // the same instance never shows two different states.

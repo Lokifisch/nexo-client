@@ -113,6 +113,16 @@ impl Paths {
         self.root.join("settings.json")
     }
 
+    /// One JSON line per finished game session; see `stats`. Local only.
+    pub fn stats_file(&self) -> PathBuf {
+        self.root.join("sessions.jsonl")
+    }
+
+    /// One small file per game that is up right now; see `stats::begin`.
+    pub fn stats_open_dir(&self) -> PathBuf {
+        self.root.join("sessions-open")
+    }
+
     /// Creates the directories that must exist before anything else runs.
     pub async fn ensure(&self) -> Result<()> {
         for dir in [

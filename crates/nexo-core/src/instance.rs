@@ -177,6 +177,57 @@ pub enum ModSource {
     Local,
 }
 
+/// Brings the mod list in line with the folder, which the game can change too (the in-game
+/// mod store installs, switches and removes jars). In memory; the next save keeps it.
+fn reconcile(instance: &mut Instance, dir: &std::path::Path) {
+    let mods = dir.join("mods");
+    let Ok(entries) = std::fs::read_dir(&mods) else {
+        return;
+    };
+    let mut on_disk: std::collections::BTreeMap<String, bool> = Default::default();
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        // Follows links: a linked jar loads like any other.
+        if !entry.path().is_file() {
+            continue;
+        }
+        if name.ends_with(".jar") {
+            on_disk.insert(name, true);
+        } else if let Some(base) = name.strip_suffix(".disabled").filter(|b| b.ends_with(".jar")) {
+            on_disk.entry(base.to_string()).or_insert(false);
+        }
+    }
+    let elsewhere = |name: &str| {
+        ["resourcepacks", "shaderpacks"].iter().any(|folder| {
+            dir.join(folder).join(name).exists() || dir.join(folder).join(format!("{name}.disabled")).exists()
+        })
+    };
+    // Nexo Mod's own entry is left for its updater to judge.
+    instance.mods.retain_mut(|m| match on_disk.get(&m.file_name) {
+        Some(enabled) => {
+            m.enabled = *enabled;
+            true
+        }
+        None => m.source == ModSource::NexoMod || !m.file_name.ends_with(".jar") || elsewhere(&m.file_name),
+    });
+    for (file_name, enabled) in on_disk {
+        if instance.mods.iter().any(|m| m.file_name == file_name) {
+            continue;
+        }
+        instance.mods.push(InstalledMod {
+            project_id: format!("local:{file_name}"),
+            name: file_name.trim_end_matches(".jar").to_string(),
+            version_id: String::new(),
+            version_number: "local file".to_string(),
+            file_name,
+            source: ModSource::Local,
+            enabled,
+            edition: None,
+            sha256: None,
+        });
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct InstanceStore {
     paths: crate::paths::Paths,
@@ -231,6 +282,10 @@ impl InstanceStore {
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str());
         instance.validate(dir_name)?;
+        let mut instance = instance;
+        if let Some(dir) = path.parent() {
+            reconcile(&mut instance, dir);
+        }
         Ok(instance)
     }
 
@@ -386,5 +441,28 @@ mod tests {
         assert!(loaded.is_installed());
 
         tokio::fs::remove_dir_all(&temp).await.ok();
+    }
+}
+
+#[cfg(test)]
+mod reconcile_tests {
+    use super::*;
+
+    #[test]
+    fn the_list_follows_the_mods_folder() {
+        let dir = std::env::temp_dir().join(format!("nexo-reconcile-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("mods")).unwrap();
+        std::fs::write(dir.join("mods/new.jar"), b"").unwrap();
+        let mut instance = Instance::new("t", "26.3", Loader::Fabric);
+        reconcile(&mut instance, &dir);
+        assert_eq!(instance.mods.len(), 1);
+        assert!(instance.mods[0].enabled);
+        std::fs::rename(dir.join("mods/new.jar"), dir.join("mods/new.jar.disabled")).unwrap();
+        reconcile(&mut instance, &dir);
+        assert!(!instance.mods[0].enabled);
+        std::fs::remove_file(dir.join("mods/new.jar.disabled")).unwrap();
+        reconcile(&mut instance, &dir);
+        assert!(instance.mods.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

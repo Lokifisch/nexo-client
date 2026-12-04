@@ -158,7 +158,7 @@ pub async fn worlds(instance: &Path) -> Vec<World> {
             game_version: level.as_ref().and_then(|l| l.game_version.clone()),
             mode: level.as_ref().and_then(|l| l.mode),
             hardcore: level.as_ref().is_some_and(|l| l.hardcore),
-            size: dir_size(&path).await,
+            size: dir_size(&path, MAX_WALK_ENTRIES).await,
             icon: tokio::fs::metadata(&icon).await.is_ok().then_some(icon),
             folder,
             path,
@@ -243,7 +243,9 @@ fn game_mode(id: i64) -> Option<&'static str> {
 /// than no number.
 const MAX_WALK_ENTRIES: usize = 60_000;
 
-async fn dir_size(dir: &Path) -> u64 {
+/// Total bytes under `dir`, counting at most `limit` directory entries (the
+/// number is then a floor). Instance sizing passes `usize::MAX`.
+pub async fn dir_size(dir: &Path, limit: usize) -> u64 {
     let mut total = 0;
     let mut seen = 0;
     let mut stack = vec![dir.to_path_buf()];
@@ -254,7 +256,7 @@ async fn dir_size(dir: &Path) -> u64 {
         };
         while let Ok(Some(item)) = read.next_entry().await {
             seen += 1;
-            if seen > MAX_WALK_ENTRIES {
+            if seen > limit {
                 return total;
             }
             // `file_type` here rather than `metadata`: it needs no extra stat

@@ -108,10 +108,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
         CapeTab::Review => ("Review", "Nobody else sees a cape until it is approved here.", review_grid(app)),
     };
     let help: Element<'_, Message> = if app.cape_tab == CapeTab::Mine {
-        let (used, limit) = mine.map_or((0, 5), |m| (m.mine.iter().filter(|c| c.status.as_deref() != Some("rejected")).count(), m.limit));
         column![
             text(title).size(18).font(theme::bold()).color(theme::text()),
-            text(format!("{used} of {limit} uploads used. Each is reviewed before anyone else can see or wear it. Start from the template: it shows where the cape and the elytra go."))
+            text(format!("{} Each is reviewed before anyone else can see or wear it. Start from the template: it shows where the cape and the elytra go.", uploads_used(mine)))
                 .size(12)
                 .color(theme::muted()),
         ]
@@ -136,6 +135,15 @@ pub fn view(app: &App) -> Element<'_, Message> {
 /// The popup's name field, focused when it opens.
 pub const NAME_FIELD: &str = "cape-upload-name";
 
+/// "2 of 5 uploads used.", or no cap for reviewers (the service doesn't limit them).
+fn uploads_used(mine: Option<&nexo_core::nexo_capes::Mine>) -> String {
+    let used = mine.map_or(0, |m| m.mine.iter().filter(|c| c.status.as_deref() != Some("rejected")).count());
+    match mine {
+        Some(m) if m.admin => format!("{used} uploads, no limit for reviewers."),
+        _ => format!("{used} of {} uploads used.", mine.map_or(5, |m| m.limit)),
+    }
+}
+
 /// Over the whole screen: the chosen cape on the player's back, and a name for it.
 fn upload_popup<'a>(app: &'a App, draft: &'a crate::CapeDraft) -> Element<'a, Message> {
     let preview: Element<'_, Message> = match &draft.texture {
@@ -143,7 +151,6 @@ fn upload_popup<'a>(app: &'a App, draft: &'a crate::CapeDraft) -> Element<'a, Me
         Ok(texture) => container(back(app, &format!("draft:{:p}", Arc::as_ptr(texture)), Some(Arc::clone(texture)))).width(220).into(),
         Err(_) => container(text("✕").size(40).color(theme::danger())).width(220).height(220).center_x(220).center_y(220).style(theme::well).into(),
     };
-    let (used, limit) = app.capes_mine().map_or((0, 5), |m| (m.mine.iter().filter(|c| c.status.as_deref() != Some("rejected")).count(), m.limit));
     let ready = draft.texture.is_ok() && !draft.name.trim().is_empty() && !draft.sending;
     let problem = draft.texture.as_ref().err().or(draft.error.as_ref());
     let name = text_input("Cape name", &draft.name)
@@ -154,7 +161,7 @@ fn upload_popup<'a>(app: &'a App, draft: &'a crate::CapeDraft) -> Element<'a, Me
         .size(14);
     let form = column![
         text("Name your cape").size(20).font(theme::bold()).color(theme::text()),
-        text(format!("Shown under it to everyone, with your name, once it is approved. {used} of {limit} uploads used."))
+        text(format!("Shown under it to everyone, with your name, once it is approved. {}", uploads_used(app.capes_mine())))
             .size(12)
             .color(theme::muted()),
         Space::new().height(6),

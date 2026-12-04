@@ -30,6 +30,8 @@ use std::sync::Arc;
 /// Minecraft version new instances default to — the single version `Mod/`
 /// targets for v1.
 const DEFAULT_GAME_VERSION: &str = "26.3";
+/// How long measured instance sizes are reused before the next walk.
+const SIZES_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Where `App::clock` wraps, in seconds.
 ///
@@ -119,6 +121,8 @@ pub struct QueuedInstall {
     pub instance: String,
     pub project: String,
     pub kind: ProjectKind,
+    /// What was worked out, and where needed agreed to.
+    pub plan: Vec<nexo_core::content::PlanItem>,
 }
 
 pub mod motion_keys {
@@ -138,6 +142,8 @@ pub enum Screen {
     Capes,
     /// Name and skin history of any player, from crafty.gg.
     History,
+    /// Play time per instance and per day, from `sessions.jsonl`.
+    Stats,
     /// Every Paper server this machine knows about — see `Mod/ROADMAP.md`
     /// Phase 7. Cross-instance, unlike the other screens: a hosted server
     /// outlives the "open instance" concept the details screen is scoped to.
@@ -258,6 +264,10 @@ pub struct App {
     new_with_nexo: bool,
     /// Open export picker: instance id and (top-level entry, included).
     export_pick: Option<(String, Vec<(String, bool)>)>,
+    /// Installs being looked up on Modrinth, as (instance, project).
+    pub planning: Vec<(String, String)>,
+    /// Installs waiting for a yes, because they bring more than was clicked or are little vetted.
+    pub install_ask: std::collections::VecDeque<QueuedInstall>,
 
     /// True while the browser sign-in is outstanding, so the button can't be
     /// pressed twice — the second attempt would fail to bind the callback
@@ -469,6 +479,15 @@ pub struct App {
     skin_query: String,
     history_query: String,
     history: screens::history::State,
+    /// Every recorded game session, read when the Stats screen opens.
+    stats: Option<Vec<nexo_core::stats::Session>>,
+    /// Bytes on disk per instance id, measured when Instances or Settings opens.
+    instance_sizes: std::collections::HashMap<String, u64>,
+    /// Bumped whenever the instance set changes, so a walk that began before
+    /// that is dropped instead of overwriting newer numbers.
+    sizes_gen: u64,
+    sizes_walking: bool,
+    sizes_at: Option<std::time::Instant>,
     /// The saved skin being renamed, and the name typed so far.
     renaming_skin: Option<(String, String)>,
     /// "Continue without an account" was pressed on the welcome screen.
@@ -664,6 +683,13 @@ pub enum Message {
         project: String,
     },
     InstallDone(Result<(), String>),
+    InstallPlanned {
+        instance: String,
+        project: String,
+        kind: ProjectKind,
+        result: Result<Vec<nexo_core::content::PlanItem>, String>,
+    },
+    InstallConfirm(bool),
     AddFromFile(String),
     RemoveContent {
         instance: String,
@@ -732,6 +758,10 @@ pub enum Message {
     HistoryQuery(String),
     HistorySearch,
     HistoryLoaded(Result<Arc<screens::history::Loaded>, String>),
+    LoadStats,
+    StatsLoaded(Vec<nexo_core::stats::Session>),
+    LoadSizes,
+    SizesLoaded(u64, std::collections::HashMap<String, u64>),
     /// Starts renaming a saved skin.
     RenameSkin(String),
     RenameDraft(String),
@@ -805,6 +835,8 @@ impl App {
             new_version: DEFAULT_GAME_VERSION.to_string(),
             new_with_nexo: true,
             export_pick: None,
+            planning: Vec::new(),
+            install_ask: Default::default(),
             signing_in: false,
             faces: std::collections::HashMap::new(),
             skin_texture: None,
@@ -892,6 +924,11 @@ impl App {
             skin_query: String::new(),
             history_query: String::new(),
             history: screens::history::State::default(),
+            stats: None,
+            instance_sizes: std::collections::HashMap::new(),
+            sizes_gen: 0,
+            sizes_walking: false,
+            sizes_at: None,
             renaming_skin: None,
             welcome_dismissed: false,
             accounts_loaded: false,
@@ -973,7 +1010,14 @@ impl App {
             Message::Booted(Ok(core)) => {
                 self.core = Some(core.clone());
                 self.status = Status::Idle;
+                // Play time of games that outlived the last launcher; before any launch of this one.
+                let paths = core.paths.clone();
+                let settle = Task::perform(
+                    tokio::task::spawn_blocking(move || nexo_core::stats::settle_now(&paths)),
+                    |_| Message::Noop,
+                );
                 Task::batch([
+                    settle,
                     reload(core.clone()),
                     load_versions(core),
                     // Quietly: see `Message::CheckForUpdate`.
@@ -994,12 +1038,20 @@ impl App {
                 active,
             } => {
                 let changed = self.active_account != active;
+                let mut tasks = Vec::new();
+                let ids = |list: &[Instance]| list.iter().map(|i| i.id.clone()).collect::<std::collections::HashSet<_>>();
+                if ids(&self.instances) != ids(&instances) {
+                    self.sizes_gen += 1;
+                    self.sizes_at = None;
+                    // A page that shows sizes is open now: measure again rather than wait for a revisit.
+                    if matches!(self.screen, Screen::Instances | Screen::Settings) {
+                        tasks.push(Task::done(Message::LoadSizes));
+                    }
+                }
                 self.instances = instances;
                 self.accounts = accounts;
                 self.active_account = active;
                 self.accounts_loaded = true;
-
-                let mut tasks = Vec::new();
 
                 // Only re-fetch the 3D textures when the active account
                 // actually changed; reload() runs after nearly every action.
@@ -1060,10 +1112,23 @@ impl App {
                 let opening_servers = screen == Screen::Servers && self.screen != Screen::Servers;
                 let opening_console = matches!(&screen, Screen::PaperConsole(_)) && screen != self.screen;
                 let opening_settings = screen == Screen::Settings && self.screen != Screen::Settings;
+                let opening_stats = screen == Screen::Stats && self.screen != Screen::Stats;
+                let opening_instances = screen == Screen::Instances && self.screen != Screen::Instances;
                 self.screen = screen.clone();
                 let host_task = screens::hosting::on_navigate(self, &screen);
+                if opening_stats {
+                    return Task::batch([Task::done(Message::LoadStats), host_task]);
+                }
+                if opening_instances {
+                    return Task::batch([Task::done(Message::LoadSizes), host_task]);
+                }
                 if opening_settings {
-                    return Task::batch([Task::done(Message::LoadJavaOptions), host_task, screens::hosting::load_total_memory(self)]);
+                    return Task::batch([
+                        Task::done(Message::LoadJavaOptions),
+                        Task::done(Message::LoadSizes),
+                        host_task,
+                        screens::hosting::load_total_memory(self),
+                    ]);
                 }
                 if opening_console {
                     self.paper_console_log = None;
@@ -1649,9 +1714,9 @@ impl App {
                 // stale the moment it matters — and a directory read is
                 // cheap next to being wrong about what is on disk.
                 match tab {
-                    screens::instance::Tab::Overview | screens::instance::Tab::Content => {
-                        Task::none()
-                    }
+                    screens::instance::Tab::Overview => Task::none(),
+                    // The running game can add and remove mods.
+                    screens::instance::Tab::Content => self.core.clone().map(reload).unwrap_or_else(Task::none),
                     screens::instance::Tab::Files => {
                         Task::done(Message::BrowseFiles(self.files_at.clone()))
                     }
@@ -2288,12 +2353,62 @@ impl App {
             }
 
             Message::InstallProject { instance, project } => {
-                if self.core.is_none() || self.install_queue.iter().any(|q| q.instance == instance && q.project == project) {
+                let Some(core) = self.core.clone() else {
+                    return Task::none();
+                };
+                let same = |q: &QueuedInstall| q.instance == instance && q.project == project;
+                if self.install_queue.iter().any(same)
+                    || self.install_ask.iter().any(same)
+                    || self.planning.iter().any(|(i, p)| *i == instance && *p == project)
+                {
                     return Task::none();
                 }
-                self.install_queue.push_back(QueuedInstall { instance, project, kind: self.content_kind });
-                // Otherwise the one running starts this when it finishes.
-                if self.install_queue.len() == 1 { self.next_install() } else { Task::none() }
+                self.planning.push((instance.clone(), project.clone()));
+                let kind = self.content_kind;
+                let (i, p) = (instance.clone(), project.clone());
+                Task::perform(
+                    async move {
+                        let target = core.instances.get(&i).await.map_err(|e| e.to_string())?;
+                        core.content.plan(&target, &p, kind).await.map_err(|e| e.to_string())
+                    },
+                    move |result| Message::InstallPlanned {
+                        instance: instance.clone(),
+                        project: project.clone(),
+                        kind,
+                        result,
+                    },
+                )
+            }
+
+            Message::InstallPlanned { instance, project, kind, result } => {
+                self.planning.retain(|(i, p)| !(*i == instance && *p == project));
+                match result {
+                    Err(err) => {
+                        self.status = Status::Error(err);
+                        Task::none()
+                    }
+                    Ok(plan) => {
+                        let ask = plan.len() > 1 || plan.iter().any(|item| item.little_vetted());
+                        let queued = QueuedInstall { instance, project, kind, plan };
+                        if ask {
+                            self.install_ask.push_back(queued);
+                            Task::none()
+                        } else {
+                            self.enqueue_install(queued)
+                        }
+                    }
+                }
+            }
+
+            Message::InstallConfirm(yes) => {
+                // Only the question on screen can be answered.
+                let Screen::Instance(id) = &self.screen else {
+                    return Task::none();
+                };
+                match self.install_ask.iter().position(|q| q.instance == *id).and_then(|at| self.install_ask.remove(at)) {
+                    Some(queued) if yes => self.enqueue_install(queued),
+                    _ => Task::none(),
+                }
             }
 
             Message::InstallDone(result) => {
@@ -2731,6 +2846,56 @@ impl App {
                 self.history = screens::history::State::Loading;
                 let name = self.history_query.trim().to_string();
                 Task::perform(screens::history::load(core, name), Message::HistoryLoaded)
+            }
+
+            Message::LoadStats => match self.core.as_ref() {
+                Some(core) => Task::perform(screens::stats::load(core.paths.clone()), Message::StatsLoaded),
+                None => Task::none(),
+            },
+
+            Message::StatsLoaded(sessions) => {
+                self.stats = Some(sessions);
+                Task::none()
+            }
+
+            Message::LoadSizes => {
+                let Some(core) = self.core.clone() else { return Task::none() };
+                // One walk at a time, and a result under a minute old is reused: the
+                // screens ask on every visit and a big modpack takes a while to walk.
+                // ponytail: a world grown during the minute shows its old size until the next visit.
+                if self.sizes_walking || self.sizes_at.is_some_and(|at| at.elapsed() < SIZES_TTL) {
+                    return Task::none();
+                }
+                self.sizes_walking = true;
+                let generation = self.sizes_gen;
+                let ids: Vec<String> = self.instances.iter().map(|i| i.id.clone()).collect();
+                Task::perform(
+                    async move {
+                        let mut sizes = std::collections::HashMap::new();
+                        for id in ids {
+                            // No entry cap: a modpack with its worlds is the case this is for.
+                            let bytes = nexo_core::browse::dir_size(&core.paths.instance(&id), usize::MAX).await;
+                            sizes.insert(id, bytes);
+                        }
+                        (generation, sizes)
+                    },
+                    |(generation, sizes)| Message::SizesLoaded(generation, sizes),
+                )
+            }
+
+            Message::SizesLoaded(generation, sizes) => {
+                self.sizes_walking = false;
+                if generation != self.sizes_gen {
+                    // The instance set changed mid-walk: these numbers miss or keep someone.
+                    return if matches!(self.screen, Screen::Instances | Screen::Settings) {
+                        Task::done(Message::LoadSizes)
+                    } else {
+                        Task::none()
+                    };
+                }
+                self.instance_sizes = sizes;
+                self.sizes_at = Some(std::time::Instant::now());
+                Task::none()
             }
 
             Message::HistoryLoaded(result) => {
@@ -3321,6 +3486,10 @@ impl App {
                     async move {
                         // Spawned so a panic inside play_as still ends in
                         // Failed + GameExited instead of a stuck button.
+                        // A game left by an earlier launcher is settled now, while its
+                        // latest.log is still its own: this launch rewrites that file.
+                        let paths = core.paths.clone();
+                        let _ = tokio::task::spawn_blocking(move || nexo_core::stats::settle_now(&paths)).await;
                         let c2 = core.clone();
                         let (id2, uuid2, tx2) = (id.clone(), uuid.clone(), tx.clone());
                         let res = tokio::spawn(async move { c2.play_as(&id2, Some(&uuid2), Some(&tx2)).await })
@@ -3331,9 +3500,28 @@ impl App {
                         } else {
                             let _ = tx.send(Progress::Done);
                             let _ = started.send(());
+                            let (began, clock) = (std::time::Instant::now(), std::time::SystemTime::now());
+                            let mut session = nexo_core::stats::Session {
+                                instance: id,
+                                account: uuid,
+                                start: clock.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
+                                secs: 0,
+                            };
+                            // The game isn't tied to this window, so a note of it being up
+                            // lets the next launcher start record the session if we're gone first.
+                            let (paths, marker) = (core.paths.clone(), session.clone());
+                            if let Ok(Err(err)) = tokio::task::spawn_blocking(move || nexo_core::stats::begin(&paths, &marker)).await {
+                                tracing::warn!(%err, "could not note the running game; its play time may not be recorded if the launcher closes first");
+                            }
                             // Resolves when the JVM exits, however that
                             // happens — quit from the menu, crash, or Stop.
                             core.running.wait_for_exit(&key).await;
+                            session.secs = began.elapsed().as_secs();
+                            let paths = core.paths.clone();
+                            let written = tokio::task::spawn_blocking(move || nexo_core::stats::finish(&paths, &session)).await;
+                            if let Ok(Err(err)) = written {
+                                tracing::warn!(%err, "could not record the play time");
+                            }
                         }
                         key
                     },
@@ -3502,6 +3690,7 @@ impl App {
             Screen::Skins => screens::skins::view(self),
             Screen::Capes => screens::capes::view(self),
             Screen::History => screens::history::view(self),
+            Screen::Stats => screens::stats::view(self),
             Screen::Servers => screens::hosting::list_view(self),
             Screen::Settings => screens::settings::view(self),
             Screen::NewServer => screens::server_wizard::view(self),
@@ -3833,8 +4022,14 @@ impl App {
     }
 
     /// Starts whatever is at the front of the install queue.
+    fn enqueue_install(&mut self, queued: QueuedInstall) -> Task<Message> {
+        self.install_queue.push_back(queued);
+        // Otherwise the one running starts this when it finishes.
+        if self.install_queue.len() == 1 { self.next_install() } else { Task::none() }
+    }
+
     fn next_install(&mut self) -> Task<Message> {
-        let Some(QueuedInstall { instance, project, kind }) = self.install_queue.front().cloned() else {
+        let Some(QueuedInstall { instance, kind, plan, .. }) = self.install_queue.front().cloned() else {
             return Task::none();
         };
         let Some(core) = self.core.clone() else {
@@ -3843,8 +4038,10 @@ impl App {
         Task::perform(
             async move {
                 let mut target = core.instances.get(&instance).await.map_err(|e| e.to_string())?;
-                core.content.install_modrinth(&mut target, &project, kind).await.map_err(|e| e.to_string())?;
-                core.instances.save(&target).await.map_err(|e| e.to_string())
+                let installed = core.content.install_plan(&mut target, kind, &plan).await;
+                // Saved either way: what did arrive is on disk and has to be listed.
+                core.instances.save(&target).await.map_err(|e| e.to_string())?;
+                installed.map_err(|e| e.to_string())
             },
             Message::InstallDone,
         )
@@ -3977,6 +4174,16 @@ impl App {
             }));
         }
 
+        // Escape answers no to an install question.
+        if !self.install_ask.is_empty() {
+            feeds.push(iced::event::listen_with(|event, _status, _window| match event {
+                iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape), .. }) => {
+                    Some(Message::InstallConfirm(false))
+                }
+                _ => None,
+            }));
+        }
+
         // Escape closes the export popup.
         if self.export_pick.is_some() {
             feeds.push(iced::event::listen_with(|event, _status, _window| match event {
@@ -4024,6 +4231,32 @@ impl App {
     }
 }
 
+/// Made-up play time for the dev screens and offscreen pictures: nothing real is read or shown.
+fn demo_sessions() -> Vec<nexo_core::stats::Session> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let session = |instance: &str, days_ago: u64, mins: u64| nexo_core::stats::Session {
+        instance: instance.into(),
+        account: "0".repeat(32),
+        start: now - days_ago * 86_400,
+        secs: mins * 60,
+    };
+    vec![
+        session("Nexo 26.3", 0, 95),
+        session("Nexo 26.3", 0, 40),
+        session("Nexo 26.3", 1, 150),
+        session("PvP practice", 1, 55),
+        session("Nexo 26.3", 2, 210),
+        session("Modded survival", 3, 320),
+        session("PvP practice", 4, 25),
+        session("Nexo 26.3", 6, 80),
+        session("Modded survival", 7, 180),
+        session("Modded survival", 8, 240),
+        session("Nexo 26.3", 10, 45),
+        session("PvP practice", 12, 70),
+        session("Old test", 30, 20),
+    ]
+}
+
 /// Debug builds only: `NEXO_DEV_SCREEN` opens a screen at boot, so a screen
 /// can be screenshotted without driving the mouse. `wizard:<0-4>` is a wizard
 /// step; `server:<id>:<0-4>` is a dashboard tab.
@@ -4038,6 +4271,8 @@ fn dev_screen() -> Task<Message> {
     let later = |m: Message| Task::perform(tokio::time::sleep(std::time::Duration::from_millis(1500)), move |_| m.clone());
     match parts.next() {
         Some("servers") => Task::done(Message::Navigate(Screen::Servers)),
+        // The Stats screen over made-up sessions, so the real file is neither read nor needed.
+        Some("stats") => Task::done(Message::StatsLoaded(demo_sessions())).chain(Task::done(Message::Navigate(Screen::Stats))),
         // Home as a signed-in player with nothing set up, with no real account.
         Some("setup") => {
             let account = Account {
@@ -4615,6 +4850,83 @@ mod motion_frames {
         crate::motion::set_reduced(false);
     }
 
+    /// Stats, Instances with sizes, and Settings (storage, then a light custom theme
+    /// with rounder corners), over made-up data and drawn offscreen. Writes the
+    /// appearance file, so it only runs with a scratch data directory:
+    /// `XDG_DATA_HOME=<scratch> NEXO_FRAME_DIR=<dir> cargo test -p nexo-app stats_and_settings_offscreen -- --ignored`
+    #[test]
+    #[ignore = "writes images and an appearance file; run by hand"]
+    fn stats_and_settings_offscreen() {
+        use screens::settings::{Msg, Tab};
+        let home = std::env::var("HOME").unwrap();
+        assert!(!nexo_core::Paths::discover().unwrap().root().starts_with(home + "/.local"), "set XDG_DATA_HOME");
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let (fonts, font) = screens::settings::startup_fonts();
+        theme::set_font(font);
+        let shoot_at = |app: &App, name: &str, width: f32, height: f32| {
+            let settings = iced::Settings { fonts: fonts.clone(), default_font: font, ..Default::default() };
+            let mut ui = Simulator::with_size(settings, iced::Size::new(width, height), app.view());
+            let snapshot = ui.snapshot(&theme::current()).unwrap();
+            snapshot.matches_image(dir().join(format!("{name}.png"))).unwrap();
+        };
+        let shoot = |app: &App, name: &str, height: f32| shoot_at(app, name, 1280.0, height);
+        let (mut app, _) = App::boot();
+        app.accounts_loaded = true;
+        app.focused = true;
+        app.status = Status::Idle;
+        app.accounts = vec![Account {
+            uuid: "00000000000000000000000000000000".into(),
+            username: "Friend".into(),
+            access_token: String::new(),
+            refresh_token: String::new(),
+            expires_at: 0,
+            skin_url: None,
+            skin_model: Default::default(),
+            cape_url: None,
+        }];
+        app.active_account = Some(app.accounts[0].uuid.clone());
+        crate::motion::set_reduced(true);
+
+        let gib = 1024 * 1024 * 1024;
+        for (name, bytes) in [("Nexo 26.3", 2 * gib + gib / 3), ("PvP practice", 900 * 1024 * 1024), ("Modded survival", 6 * gib), ("Old test", 40 * 1024)] {
+            let mut instance = Instance::new(name, "26.3", Loader::Fabric);
+            instance.id = name.to_string();
+            app.instance_sizes.insert(instance.id.clone(), bytes);
+            app.instances.push(instance);
+        }
+        app.stats = Some(demo_sessions());
+        app.screen = Screen::Stats;
+        shoot(&app, "stats", 900.0);
+        app.stats = Some(Vec::new());
+        shoot(&app, "stats-empty", 400.0);
+
+        app.screen = Screen::Instances;
+        shoot(&app, "instances", 640.0);
+        // The window's minimum size: the rail must still reach Play.
+        shoot_at(&app, "rail-min-window", 880.0, 600.0);
+
+        app.screen = Screen::Settings;
+        app.settings_tab = Tab::Games;
+        shoot(&app, "settings-storage", 1000.0);
+
+        // A light custom theme with rounder corners, made through the editor's own messages.
+        app.settings_tab = Tab::Appearance;
+        for msg in [Msg::New, Msg::Base(theme::Base::Light), Msg::Radius(170)] {
+            let _ = app.update(Message::ThemeEditor(msg));
+        }
+        shoot(&app, "settings-light", 2200.0);
+        app.screen = Screen::Stats;
+        app.stats = Some(demo_sessions());
+        shoot(&app, "stats-light", 900.0);
+        app.screen = Screen::Instances;
+        shoot(&app, "instances-light", 640.0);
+        // And square.
+        let _ = app.update(Message::ThemeEditor(Msg::Radius(0)));
+        shoot(&app, "instances-square", 640.0);
+        crate::motion::set_reduced(false);
+    }
+
     /// Frames of the dropdown opening and a button lighting up, on a real clock.
     #[test]
     #[ignore = "writes images; run by hand"]
@@ -4747,7 +5059,7 @@ mod motion_frames {
 
         let project = |p: &str| Message::InstallProject { instance: "i0".to_string(), project: p.to_string() };
         for p in ["a", "b"] {
-            app.install_queue.push_back(QueuedInstall { instance: "i0".to_string(), project: p.to_string(), kind: ProjectKind::Mod });
+            app.install_queue.push_back(QueuedInstall { instance: "i0".to_string(), project: p.to_string(), kind: ProjectKind::Mod, plan: Vec::new() });
         }
         let _ = app.update(project("a"));
         assert_eq!(app.install_queue.len(), 2, "a second click on a queued mod adds nothing");
