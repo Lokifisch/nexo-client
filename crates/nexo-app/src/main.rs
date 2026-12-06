@@ -56,6 +56,12 @@ const FACE_SCALE: u32 = 4;
 
 
 fn main() -> iced::Result {
+    // The game sandbox starts this binary again as a helper now and then; that run ends here, before any window.
+    #[cfg(target_os = "linux")]
+    nexo_core::sandbox::net::run_netwrap();
+    if nexo_core::sandbox::run_helper() {
+        return Ok(());
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -549,6 +555,7 @@ pub enum Message {
     },
     BrowseForJava(String),
     InstanceSaved(Result<(), String>),
+    Sandbox(screens::sandbox::Target, screens::sandbox::Edit),
 
     // Updating the launcher itself
     /// `announce` separates the check that runs at startup from one the user
@@ -1460,6 +1467,51 @@ impl App {
                     },
                     Message::InstanceSaved,
                 )
+            }
+
+            Message::Sandbox(target, edit) => {
+                use screens::sandbox::{apply, Edit, Target};
+                if let Edit::PickFolder = edit {
+                    return Task::perform(
+                        async move {
+                            let picked = rfd::AsyncFileDialog::new().set_title("Share a folder with the game").pick_folder().await;
+                            picked.map(|h| h.path().to_path_buf())
+                        },
+                        move |path| path.map_or(Message::Noop, |p| Message::Sandbox(target.clone(), Edit::AddFolder(p))),
+                    );
+                }
+                match target {
+                    Target::Global => {
+                        match edit {
+                            Edit::Mode(on) => self.settings.sandbox = on.unwrap_or(false),
+                            other => apply(&mut self.settings.sandbox_policy, other),
+                        }
+                        screens::settings::save(self);
+                        Task::none()
+                    }
+                    Target::Instance(id) => {
+                        let Some(core) = self.core.clone() else { return Task::none() };
+                        let default = self.settings.sandbox_policy.clone();
+                        Task::perform(
+                            async move {
+                                let mut inst = core.instances.get(&id).await.map_err(|e| e.to_string())?;
+                                match edit {
+                                    Edit::Mode(mode) => inst.sandbox = mode,
+                                    // Starts from what it was following, so switching on changes nothing by itself.
+                                    Edit::Custom(true) => inst.sandbox_policy = Some(default),
+                                    Edit::Custom(false) => inst.sandbox_policy = None,
+                                    other => {
+                                        if let Some(policy) = inst.sandbox_policy.as_mut() {
+                                            apply(policy, other);
+                                        }
+                                    }
+                                }
+                                core.instances.save(&inst).await.map_err(|e| e.to_string())
+                            },
+                            Message::InstanceSaved,
+                        )
+                    }
+                }
             }
 
             Message::BrowseForJava(instance) => {
@@ -3742,7 +3794,7 @@ impl App {
         // Behind everything right of the rail, not just the page, so it has no edge
         // of its own. Always a stack, so leaving Home doesn't rebuild the page's widgets.
         let backdrop: Element<'_, Message> = if on_home {
-            backdrop::view(self.effect, self.particles, self.focused, Fill)
+            backdrop::view(self.effect, self.particles, self.focused && !self.reduce_motion, Fill)
         } else {
             iced::widget::Space::new().width(Fill).height(Fill).into()
         };
@@ -5017,6 +5069,8 @@ mod motion_frames {
             last_played: None,
             memory_mb: None,
             java_path: None,
+            sandbox: None,
+            sandbox_policy: None,
             mods: Vec::new(),
         }
     }

@@ -13,6 +13,43 @@ use std::sync::{Arc, Mutex};
 use tokio::process::Child;
 use tokio::sync::{oneshot, watch};
 
+/// A game process, plain or inside the sandbox. Both can be waited for and killed; nothing else about them
+/// needs to be shared.
+pub enum GameProcess {
+    Plain(Child),
+    #[cfg(target_os = "linux")]
+    Sandboxed(Box<modrinth_sandbox::SandboxChild>),
+}
+
+impl From<Child> for GameProcess {
+    fn from(child: Child) -> Self {
+        Self::Plain(child)
+    }
+}
+
+impl GameProcess {
+    /// The exit status, as text for the log.
+    async fn wait(&mut self) -> std::io::Result<String> {
+        match self {
+            Self::Plain(child) => child.wait().await.map(|status| format!("{status:?}")),
+            #[cfg(target_os = "linux")]
+            Self::Sandboxed(child) => child
+                .wait()
+                .await
+                .map(|status| format!("{status:?}"))
+                .map_err(|err| std::io::Error::other(err.to_string())),
+        }
+    }
+
+    async fn kill(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(child) => child.kill().await,
+            #[cfg(target_os = "linux")]
+            Self::Sandboxed(child) => child.kill().await.map_err(|err| std::io::Error::other(err.to_string())),
+        }
+    }
+}
+
 /// Separates instance id from account uuid in a session key.
 const SEP: char = '#';
 
@@ -99,7 +136,8 @@ impl RunningGames {
     }
 
     /// Takes ownership of a freshly spawned child and starts watching it.
-    pub fn register(&self, instance_id: &str, mut child: Child) {
+    pub fn register(&self, instance_id: &str, child: impl Into<GameProcess>) {
+        let mut child = child.into();
         let (stop_tx, stop_rx) = oneshot::channel();
         let (exited_tx, exited_rx) = watch::channel(false);
 
@@ -124,7 +162,7 @@ impl RunningGames {
             tokio::select! {
                 result = child.wait() => {
                     match result {
-                        Ok(status) => tracing::info!(instance = %id, ?status, "game exited"),
+                        Ok(status) => tracing::info!(instance = %id, %status, "game exited"),
                         Err(err) => tracing::warn!(instance = %id, %err, "lost track of the game process"),
                     }
                 }

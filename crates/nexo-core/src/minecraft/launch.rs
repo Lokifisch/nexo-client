@@ -109,6 +109,21 @@ impl Launcher {
         Ok(command.spawn()?)
     }
 
+    /// Like [`Launcher::launch`], but inside the sandbox (`crate::sandbox`). The command is the same one;
+    /// only the way it is started differs. Output is inherited, as for a plain launch.
+    pub async fn launch_sandboxed(
+        &self,
+        instance: &Instance,
+        version: &VersionData,
+        options: &LaunchOptions,
+        policy: &crate::sandbox::SandboxPolicy,
+    ) -> Result<crate::running::GameProcess> {
+        let dir = self.paths.instance(&instance.id);
+        tokio::fs::create_dir_all(&dir).await.ctx(&dir)?;
+        let command = self.build_command(instance, version, options)?;
+        crate::sandbox::spawn(&self.paths, &instance.id, &instance.name, &command, &version.main_class, &options.java, policy).await
+    }
+
     /// Every library jar plus the client jar, in classpath order.
     fn classpath(&self, instance: &Instance, version: &VersionData) -> String {
         let mut entries: Vec<String> = Vec::new();

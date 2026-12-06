@@ -27,6 +27,7 @@ pub mod options_sync;
 pub mod paper_server;
 pub mod paths;
 pub mod running;
+pub mod sandbox;
 pub mod self_update;
 pub mod server_ping;
 pub mod settings;
@@ -275,10 +276,15 @@ impl Nexo {
         if cancelled(&prepare) {
             return Err(Error::invalid(running::LAUNCH_CANCELLED));
         }
-        let child = self
-            .launcher()
-            .launch(&instance, &version, &options)
-            .await?;
+        let launcher = self.launcher();
+        let child: running::GameProcess = match settings.sandbox_for(&instance) {
+            Some(policy) => {
+                // Said before anything starts: a game that silently ran unprotected would be worse than none.
+                sandbox::available().map_err(Error::invalid)?;
+                launcher.launch_sandboxed(&instance, &version, &options, &policy).await?
+            }
+            None => launcher.launch(&instance, &version, &options).await?.into(),
+        };
         self.running.register(&key, child);
         // A Stop between the last check and register found only the prepare
         // entry (nothing to kill); honour it now that there is a game.

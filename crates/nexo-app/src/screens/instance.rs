@@ -91,7 +91,10 @@ pub fn view<'a>(app: &'a App, instance: &'a Instance) -> Element<'a, Message> {
     .width(Fill);
 
     let body = match app.tab {
-        Tab::Overview => column![details_card(app, instance, running)].height(Fill).into(),
+        Tab::Overview => column![details_card(app, instance, running), super::sandbox::instance_view(app, instance)]
+            .spacing(14)
+            .height(Fill)
+            .into(),
         Tab::Content => content_tab(app, instance),
         Tab::Files => files_tab(app, instance),
         Tab::Worlds => worlds_tab(app, instance),

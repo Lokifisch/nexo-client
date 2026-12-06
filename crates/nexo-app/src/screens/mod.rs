@@ -9,6 +9,7 @@ pub mod paper_console;
 pub mod paper_servers;
 pub mod server_dashboard;
 pub mod server_wizard;
+pub mod sandbox;
 pub mod settings;
 pub mod skins;
 pub mod stats;

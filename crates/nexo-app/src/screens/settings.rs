@@ -339,7 +339,7 @@ pub fn load() -> Appearance {
 }
 
 /// Best effort: failing to remember a colour isn't worth interrupting anyone.
-fn save(app: &App) {
+pub(crate) fn save(app: &App) {
     let Ok(paths) = nexo_core::Paths::discover() else { return };
     if let Err(error) = app.settings.save(&paths) {
         tracing::warn!("could not save the settings: {error}");
@@ -918,7 +918,7 @@ fn heading(label: &str) -> iced::widget::Text<'_> {
 }
 
 /// A labelled row: the label, the control, and a line of help under them.
-fn field<'a>(label: &'a str, help: &'a str, control: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+pub(crate) fn field<'a>(label: &'a str, help: &'a str, control: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     column![
         row![text(label).size(14).color(theme::text()).width(160), control.into()]
             .spacing(10)
@@ -1078,6 +1078,9 @@ fn games_view(app: &App) -> Element<'_, Message> {
             row(after).spacing(6),
         ),
         Space::new().height(8),
+        heading("Sandbox"),
+        super::sandbox::global_view(app),
+        Space::new().height(8),
         storage_view(app),
     ]
     .spacing(12)
@@ -1185,7 +1188,7 @@ fn appearance_view(app: &App) -> Element<'_, Message> {
         .push(heading("Motion"))
         .push(field(
             "Reduce motion",
-            "Pages and buttons change straight away instead of animating. The background has its own Off.",
+            "Pages and buttons change straight away, and the background and the figure on Home stand still. Idle CPU drops to near zero.",
             toggler(app.reduce_motion).on_toggle(|on| Message::ThemeEditor(Msg::ReduceMotion(on))).style(theme::toggle),
         ))
         .push(Space::new().height(8))

@@ -4,6 +4,7 @@
 use crate::instance::Instance;
 use crate::minecraft::DEFAULT_MEMORY_MB;
 use crate::paths::Paths;
+use crate::sandbox::SandboxPolicy;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -35,6 +36,10 @@ pub struct Settings {
     pub after_launch: AfterLaunch,
     /// Brings Nexo Mod up to date when an instance is launched.
     pub auto_update_mod: bool,
+    /// Runs games in the sandbox unless an instance says otherwise. See [`crate::sandbox`].
+    pub sandbox: bool,
+    /// What a sandboxed game may reach, unless an instance sets its own.
+    pub sandbox_policy: SandboxPolicy,
 }
 
 impl Default for Settings {
@@ -45,6 +50,8 @@ impl Default for Settings {
             jvm_args: String::new(),
             after_launch: AfterLaunch::default(),
             auto_update_mod: true,
+            sandbox: false,
+            sandbox_policy: SandboxPolicy::default(),
         }
     }
 }
@@ -103,6 +110,15 @@ impl Settings {
             .unwrap_or(DEFAULT_MEMORY_MB)
     }
 
+    /// The sandbox rules this instance launches under, or `None` for no sandbox. An instance's own
+    /// choice wins over the global one, for the on/off switch and for the permissions separately.
+    pub fn sandbox_for(&self, instance: &Instance) -> Option<SandboxPolicy> {
+        instance
+            .sandbox
+            .unwrap_or(self.sandbox)
+            .then(|| instance.sandbox_policy.clone().unwrap_or_else(|| self.sandbox_policy.clone()))
+    }
+
     pub fn jvm_arg_list(&self) -> Vec<String> {
         self.jvm_args.split_whitespace().map(str::to_string).collect()
     }
@@ -110,6 +126,7 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
+    use crate::sandbox::NetworkMode;
     use super::*;
     use crate::instance::Loader;
 
@@ -127,6 +144,8 @@ mod tests {
             jvm_args: "-XX:+UseG1GC".into(),
             after_launch: AfterLaunch::Minimize,
             auto_update_mod: false,
+            sandbox: true,
+            sandbox_policy: SandboxPolicy { network: NetworkMode::Closed, ..Default::default() },
         };
         settings.save(&paths).unwrap();
         assert_eq!(Settings::load(&paths), settings);
@@ -160,6 +179,32 @@ mod tests {
         assert_eq!(settings.memory_for(&instance), 2048, "nonsense is ignored");
         assert_eq!(Settings { memory_mb: Some(u32::MAX), ..Default::default() }.memory_for(&instance), DEFAULT_MEMORY_MB);
         assert_eq!(Settings::default().memory_for(&Instance::new("y", "26.3", Loader::Fabric)), DEFAULT_MEMORY_MB);
+    }
+
+    #[test]
+    fn the_sandbox_follows_the_settings_until_an_instance_decides() {
+        use crate::sandbox::{Access, SandboxPolicy};
+        let mut instance = Instance::new("x", "26.3", Loader::Fabric);
+        let off = Settings::default();
+        assert_eq!(off.sandbox_for(&instance), None, "off unless asked for");
+        let on = Settings {
+            sandbox: true,
+            sandbox_policy: SandboxPolicy { network: NetworkMode::Closed, documents: Access::Read, ..Default::default() },
+            ..Default::default()
+        };
+        assert_eq!(on.sandbox_for(&instance), Some(on.sandbox_policy.clone()));
+        // The instance can switch it off, or on, whatever the default says.
+        instance.sandbox = Some(false);
+        assert_eq!(on.sandbox_for(&instance), None);
+        instance.sandbox = Some(true);
+        assert_eq!(off.sandbox_for(&instance), Some(SandboxPolicy::default()), "on here, with the default permissions");
+        // And bring its own permissions, which replace the default ones whole.
+        instance.sandbox_policy = Some(SandboxPolicy { downloads: Access::ReadWrite, ..Default::default() });
+        assert_eq!(on.sandbox_for(&instance).unwrap().downloads, Access::ReadWrite);
+        assert_eq!(on.sandbox_for(&instance).unwrap().network, NetworkMode::Open, "not merged with the default's no-network");
+        // A file from before the sandbox existed still loads, with it off.
+        let old: Settings = serde_json::from_str(r#"{"memory_mb":2048}"#).unwrap();
+        assert!(!old.sandbox && old.sandbox_policy == SandboxPolicy::default());
     }
 
     #[test]

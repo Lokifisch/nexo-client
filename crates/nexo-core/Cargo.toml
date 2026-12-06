@@ -55,3 +55,9 @@ base64 = "0.22"
 # depends on it, so this pins no new tree.
 http = "1"
 uuid = { workspace = true, features = ["v4"] }
+
+# Game sandbox. Linux only for now: the Windows and macOS backends are vendored but have never been run.
+# Needs `bwrap` (bubblewrap) and `xdg-dbus-proxy` at runtime, and libseccomp when building.
+[target.'cfg(target_os = "linux")'.dependencies]
+modrinth-sandbox = { path = "../modrinth-sandbox" }
+libc = "0.2"

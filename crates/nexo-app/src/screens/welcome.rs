@@ -46,7 +46,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     ];
 
     let left = stack![
-        crate::backdrop::view(app.effect, app.particles, app.focused, Fill),
+        crate::backdrop::view(app.effect, app.particles, app.focused && !app.reduce_motion, Fill),
         container(column![brand, Space::new().height(Fill), pitch]).padding(48).width(Fill).height(Fill),
     ];
 

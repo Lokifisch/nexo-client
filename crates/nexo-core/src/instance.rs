@@ -71,6 +71,12 @@ pub struct Instance {
     /// Overrides Java autodetection for this instance only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub java_path: Option<PathBuf>,
+    /// Sandbox on or off for this instance. `None` follows the global setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<bool>,
+    /// What this instance's sandbox allows. `None` follows the global default permissions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_policy: Option<crate::sandbox::SandboxPolicy>,
 
     /// Content installed into `mods/`, tracked so the UI can list, update,
     /// and remove mods without re-reading jar metadata off disk.
@@ -112,6 +118,8 @@ impl Instance {
             last_played: None,
             memory_mb: None,
             java_path: None,
+            sandbox: None,
+            sandbox_policy: None,
             mods: Vec::new(),
         }
     }

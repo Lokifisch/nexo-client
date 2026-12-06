@@ -91,6 +91,12 @@ impl Paths {
         self.root.join("servers")
     }
 
+    /// Scratch space for sandboxed games: the home folder they see (`persist`) and the files the launcher
+    /// gives them to run (`launcher`, which a game can't write to). See `sandbox`.
+    pub fn sandbox(&self) -> PathBuf {
+        self.root.join("sandbox")
+    }
+
     /// Runtimes we downloaded ourselves, when no suitable system JDK exists.
     pub fn java_runtimes(&self) -> PathBuf {
         self.root.join("java")
