@@ -68,7 +68,7 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev libwayland-dev
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libseccomp-dev
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -139,7 +139,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y debhelper dpkg-dev pkg-config libfontconfig-dev libxkbcommon-dev libwayland-dev
+          sudo apt-get install -y debhelper dpkg-dev pkg-config libfontconfig-dev libxkbcommon-dev libwayland-dev libseccomp-dev
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2

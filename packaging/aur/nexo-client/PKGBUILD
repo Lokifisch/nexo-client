@@ -16,6 +16,7 @@ license=('MIT')
 depends=(
 	'vulkan-icd-loader'
 	'libxkbcommon'
+	'libseccomp'
 	'wayland'
 	'libx11'
 	'libxcursor'

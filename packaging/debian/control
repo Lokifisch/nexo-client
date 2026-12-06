@@ -6,7 +6,8 @@ Build-Depends: debhelper-compat (= 13),
                cargo,
                rustc (>= 1.85),
                pkg-config,
-               libfontconfig-dev
+               libfontconfig-dev,
+               libseccomp-dev
 Standards-Version: 4.6.2
 Homepage: https://github.com/Lokifisch/nexo-client
 Rules-Requires-Root: no

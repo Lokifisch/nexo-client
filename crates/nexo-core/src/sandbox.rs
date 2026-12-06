@@ -384,6 +384,7 @@ mod tests {
         assert_eq!(exposed_paths(&policy, Some(Path::new("/h/Documents")), Some(Path::new("/h/Downloads")), None, &[]), Exposed::default());
     }
 
+    #[cfg(unix)]
     #[test]
     fn documents_downloads_and_custom_folders_are_resolved_by_access() {
         let policy = SandboxPolicy {
@@ -403,6 +404,7 @@ mod tests {
         assert_eq!(exposed_paths(&policy, None, None, None, &[]).read_only, [PathBuf::from("/data/packs")]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn folders_that_would_expose_too_much_are_dropped() {
         let home = Path::new("/home/me");
@@ -452,6 +454,7 @@ mod tests {
         assert!(!folder.write, "read only unless it says otherwise");
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_launch_command_is_split_at_the_main_class() {
         let args = os(&[
