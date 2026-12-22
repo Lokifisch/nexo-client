@@ -30,9 +30,10 @@ pub struct MigrationReport {
 }
 
 impl crate::Nexo {
-    /// Refuses anything but a real, newer Minecraft version the instance's
-    /// loader supports — the target can come from a release manifest, and an
-    /// older one would open the worlds in a version that corrupts them.
+    /// Refuses anything but a real, different Minecraft version the instance's
+    /// loader supports — the target can come from a release manifest. Going
+    /// down is allowed (worlds saved by a newer version may not open, which
+    /// is why `saves` and `mods` are backed up first).
     pub async fn migrate_instance(
         &self,
         instance_id: &str,
@@ -42,7 +43,7 @@ impl crate::Nexo {
         let manifest = self.installer.version_manifest().await?;
         let position = |id: &str| manifest.versions.iter().position(|v| v.id == id);
         match (position(to_version), position(&instance.game_version)) {
-            (Some(to), Some(from)) if to < from => {}
+            (Some(to), Some(from)) if to != from => {}
             (None, _) => {
                 return Err(Error::invalid(format!(
                     "Minecraft {to_version} doesn't exist"
@@ -50,7 +51,7 @@ impl crate::Nexo {
             }
             _ => {
                 return Err(Error::invalid(format!(
-                    "{to_version} isn't newer than {}; migrating can only upgrade",
+                    "the instance is already on {}",
                     instance.game_version
                 )));
             }
@@ -93,6 +94,11 @@ impl crate::Nexo {
             }
         }
         tokio::fs::create_dir_all(&backup).await.ctx(&backup)?;
+        // A newer game rewrites options.txt; a way back needs the old one.
+        let options = dir.join("options.txt");
+        if options.is_file() {
+            tokio::fs::copy(&options, backup.join("options.txt")).await.ctx(&options)?;
+        }
         let manifest = dir.join(crate::instance::MANIFEST);
         tokio::fs::copy(&manifest, backup.join(crate::instance::MANIFEST))
             .await

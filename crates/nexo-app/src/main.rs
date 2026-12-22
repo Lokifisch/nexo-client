@@ -3887,18 +3887,10 @@ impl App {
         self.nexo_releases.iter().find(|r| r.manifest.minecraft_version == version)
     }
 
-    /// Releases newer than `current`, newest first.
-    fn newer_versions(&self, current: &str) -> Vec<String> {
-        match self.game_versions.iter().position(|v| v == current) {
-            Some(at) => self.game_versions[..at].to_vec(),
-            None => Vec::new(),
-        }
-    }
-
-    /// Where Migrate can go: newer versions only (older ones would open the worlds in a version that corrupts them).
+    /// Where Migrate can go: every other version, newer or older (going down may stop worlds from opening; the button warns and a backup is kept).
     /// An instance with Nexo Mod is offered just the versions the mod is built for, so it keeps working.
     fn migrate_choices(&self, instance: &Instance) -> Vec<String> {
-        let mut newer = self.newer_versions(&instance.game_version);
+        let mut newer: Vec<String> = self.game_versions.iter().filter(|v| **v != instance.game_version).cloned().collect();
         // Until the lookup lands (or when it failed) nothing is offered to a Nexo instance, rather than every version.
         if nexo_core::nexo_mod::installed(instance).is_some() {
             newer.retain(|v| self.release_for_version(v).is_some());

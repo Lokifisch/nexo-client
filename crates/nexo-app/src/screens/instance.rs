@@ -1951,8 +1951,13 @@ fn migrate_picker<'a>(app: &'a App, instance: &Instance, running: bool) -> Eleme
 /// First click arms, second migrates — worlds only go one way.
 fn migrate_label(app: &App, instance: &Instance, target: &str, suffix: &str) -> String {
     if app.is_armed(&crate::Armed::Migrate(instance.id.clone())) {
-        "Click again to migrate — worlds and mods get backed up".to_string()
+        if app.is_newer_version(target, &instance.game_version) {
+            "Click again to migrate — worlds and mods get backed up".to_string()
+        } else {
+            "Click again to go back — worlds saved by a newer version may not open; a backup is kept".to_string()
+        }
     } else {
-        format!("Migrate to {target}{suffix}")
+        let verb = if app.is_newer_version(target, &instance.game_version) { "Migrate" } else { "Switch" };
+        format!("{verb} to {target}{suffix}")
     }
 }
