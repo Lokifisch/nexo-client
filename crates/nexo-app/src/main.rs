@@ -308,6 +308,8 @@ pub struct App {
     /// Latest published Nexo Mod release, once looked up. `None` while
     /// unknown; the error is surfaced through `status` instead.
     nexo_release: Option<nexo_core::nexo_mod::Release>,
+    /// The newest release for every Minecraft version Nexo Mod supports, highest first. `nexo_release` is its head.
+    nexo_releases: Vec<nexo_core::nexo_mod::Release>,
     /// Why the last release lookup failed, if it did. Without this the card
     /// cannot tell "still asking" apart from "asked and it went wrong", and a
     /// failure leaves it reading "Checking for the latest release…" forever.
@@ -576,7 +578,7 @@ pub enum Message {
 
     // Nexo Mod injector
     FetchNexoRelease,
-    NexoReleaseLoaded(Result<nexo_core::nexo_mod::Release, String>),
+    NexoReleaseLoaded(Result<Vec<nexo_core::nexo_mod::Release>, String>),
     SelectNexoEdition(nexo_core::nexo_mod::Edition),
     NewWithNexoToggled(bool),
     /// The one button: a new instance with Nexo Mod, then straight into the game.
@@ -858,6 +860,7 @@ impl App {
             preparing: 0,
             launch_account: std::collections::HashMap::new(),
             nexo_release: None,
+            nexo_releases: Vec::new(),
             nexo_release_error: None,
             java_options: Vec::new(),
             update: None,
@@ -1205,10 +1208,7 @@ impl App {
                 };
 
                 let version = self.new_version.clone();
-                let with_nexo = self
-                    .nexo_release
-                    .clone()
-                    .filter(|release| self.new_with_nexo && release.manifest.minecraft_version == version);
+                let with_nexo = self.release_for_version(&version).cloned().filter(|_| self.new_with_nexo);
                 self.new_name.clear();
                 self.creating = false;
                 self.status = Status::Busy(format!("Creating {name}"));
@@ -1263,7 +1263,7 @@ impl App {
                 if let Some(existing) = self
                     .instances
                     .iter()
-                    .find(|i| nexo_core::nexo_mod::installed(i).is_some() && release.manifest.supports(i))
+                    .find(|i| nexo_core::nexo_mod::installed(i).is_some() && self.nexo_releases.iter().any(|r| r.manifest.supports(i)))
                 {
                     return Task::done(Message::Launch(existing.id.clone(), None));
                 }
@@ -1639,7 +1639,7 @@ impl App {
                 Task::perform(
                     async move {
                         core.nexo_mod
-                            .latest_including_prereleases()
+                            .latest_per_version()
                             .await
                             .map_err(|e| e.to_string())
                     },
@@ -1647,12 +1647,16 @@ impl App {
                 )
             }
 
-            Message::NexoReleaseLoaded(Ok(release)) => {
+            Message::NexoReleaseLoaded(Ok(releases)) => {
+                let Some(release) = releases.first().cloned() else {
+                    return Task::none();
+                };
                 // New instances default to what the mod runs on.
                 if self.new_version == DEFAULT_GAME_VERSION {
                     self.new_version = release.manifest.minecraft_version.clone();
                 }
                 self.nexo_release = Some(release);
+                self.nexo_releases = releases;
                 self.nexo_release_error = None;
                 // Updates happen by themselves on Play, so only what that can't do
                 // is worth saying: an instance on another Minecraft version.
@@ -1660,7 +1664,7 @@ impl App {
                     .instances
                     .iter()
                     .filter(|i| self.nexo_mod_outdated(i))
-                    .filter(|i| !self.settings.auto_update_mod || !self.nexo_release.as_ref().is_some_and(|r| r.manifest.supports(i)))
+                    .filter(|i| !self.settings.auto_update_mod || !self.release_for_instance(i).is_some_and(|r| r.manifest.supports(i)))
                     .count();
                 if let Some(release) = &self.nexo_release
                     && behind > 0
@@ -1689,10 +1693,11 @@ impl App {
                 instance: id,
                 edition,
             } => {
-                let (Some(core), Some(release)) = (self.core.clone(), self.nexo_release.clone())
+                let (Some(core), Some(headline)) = (self.core.clone(), self.nexo_release.clone())
                 else {
                     return Task::none();
                 };
+                let releases = self.nexo_releases.clone();
                 // Swapping the jar under a game, or under a launch being prepared.
                 if self.instance_running(&id) || self.preparing > 0 {
                     return Task::none();
@@ -1703,10 +1708,13 @@ impl App {
                     async move {
                         let mut instance =
                             core.instances.get(&id).await.map_err(|e| e.to_string())?;
+                        // The release built for this instance's Minecraft version; the headline only
+                        // when none fits, so `install` gives the usual "wrong version" error.
+                        let release = releases.iter().find(|r| r.manifest.supports(&instance)).unwrap_or(&headline);
                         // Installs one edition and takes the other out on the
                         // way — they can't share a mods/ folder.
                         core.nexo_mod
-                            .install(&mut instance, &release, edition)
+                            .install(&mut instance, release, edition)
                             .await
                             .map_err(|e| e.to_string())?;
                         // Persist the content list, or the install is
@@ -3860,12 +3868,23 @@ impl App {
     /// Whether any session of the instance is running.
     /// Has Nexo Mod installed, older than the newest release.
     fn nexo_mod_outdated(&self, instance: &Instance) -> bool {
-        match (&self.nexo_release, nexo_core::nexo_mod::installed(instance)) {
-            (Some(release), Some(installed)) => {
+        match (self.release_for_instance(instance), nexo_core::nexo_mod::installed(instance)) {
+            (Some(release), Some(installed)) if release.manifest.supports(instance) => {
                 nexo_core::nexo_mod::is_newer(&release.manifest.mod_version, &installed.version_number)
             }
             _ => false,
         }
+    }
+
+    /// The Nexo Mod release built for this instance's Minecraft version, else the headline one
+    /// (so the card can still explain why it doesn't fit).
+    fn release_for_instance(&self, instance: &Instance) -> Option<&nexo_core::nexo_mod::Release> {
+        self.nexo_releases.iter().find(|r| r.manifest.supports(instance)).or(self.nexo_release.as_ref())
+    }
+
+    /// The Nexo Mod release built for exactly this Minecraft version.
+    fn release_for_version(&self, version: &str) -> Option<&nexo_core::nexo_mod::Release> {
+        self.nexo_releases.iter().find(|r| r.manifest.minecraft_version == version)
     }
 
     /// Releases newer than `current`, newest first.
@@ -3876,9 +3895,20 @@ impl App {
         }
     }
 
-    /// The version Migrate would go to: the pick if it is still newer, else the mod's default, else the newest.
+    /// Where Migrate can go: newer versions only (older ones would open the worlds in a version that corrupts them).
+    /// An instance with Nexo Mod is offered just the versions the mod is built for, so it keeps working.
+    fn migrate_choices(&self, instance: &Instance) -> Vec<String> {
+        let mut newer = self.newer_versions(&instance.game_version);
+        // Until the lookup lands (or when it failed) nothing is offered to a Nexo instance, rather than every version.
+        if nexo_core::nexo_mod::installed(instance).is_some() {
+            newer.retain(|v| self.release_for_version(v).is_some());
+        }
+        newer
+    }
+
+    /// The version Migrate would go to: the pick if it is still offered, else the mod's default, else the newest.
     fn migrate_target(&self, instance: &nexo_core::instance::Instance) -> Option<String> {
-        let newer = self.newer_versions(&instance.game_version);
+        let newer = self.migrate_choices(instance);
         self.migrate_to
             .get(&instance.id)
             .filter(|v| newer.contains(v))

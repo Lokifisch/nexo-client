@@ -658,3 +658,16 @@ async fn nexo_mod_updates_itself_but_not_a_hand_copied_jar() {
 
     std::fs::remove_dir_all(paths.root()).unwrap();
 }
+
+/// What the launcher offers per Minecraft version, from the real release list: highest first, one per version.
+#[tokio::test]
+#[ignore = "hits the network"]
+async fn nexo_mod_has_a_release_per_minecraft_version() {
+    let http = reqwest::Client::builder().user_agent("nexo-live-test").build().unwrap();
+    let releases = NexoMod::new(http, temp_paths()).latest_per_version().await.unwrap();
+    let versions: Vec<_> = releases.iter().map(|r| r.manifest.minecraft_version.as_str()).collect();
+    println!("Nexo Mod is published for: {versions:?}");
+    assert!(versions.len() >= 2, "expected several Minecraft versions, got {versions:?}");
+    let mut seen = std::collections::HashSet::new();
+    assert!(versions.iter().all(|v| seen.insert(*v)), "a Minecraft version listed twice: {versions:?}");
+}

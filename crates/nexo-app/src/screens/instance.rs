@@ -371,7 +371,7 @@ fn nexo_mod_card<'a>(app: &'a App, instance: &'a Instance) -> Element<'a, Messag
 
     // Bound with an explicit type: the arms produce different widget types,
     // so inference can't pick one for `push`.
-    let section: Element<'a, Message> = match &app.nexo_release {
+    let section: Element<'a, Message> = match app.release_for_instance(instance) {
         Some(release) => release_section(app, instance, release, installed),
 
         // Release lookup hasn't landed, or it failed — offer a retry rather
@@ -1930,7 +1930,7 @@ fn migrate_picker<'a>(app: &'a App, instance: &Instance, running: bool) -> Eleme
         return Space::new().into();
     };
     let id = instance.id.clone();
-    let picker = crate::dropdown::dropdown(app.newer_versions(&instance.game_version), Some(target.clone()), {
+    let picker = crate::dropdown::dropdown(app.migrate_choices(instance), Some(target.clone()), {
         let id = id.clone();
         move |v: String| Message::MigrateTargetChanged(id.clone(), v)
     })

@@ -136,6 +136,19 @@ impl Edition {
     /// sweep `mods/` for jars nothing is tracking.
     pub fn from_file_name(file_name: &str) -> Option<Self> {
         let stem = jar_stem(file_name)?;
+        // A build for a non-default Minecraft version is named `nexomod-mc26.3-0.13.0.jar` or
+        // `nexomod-mc26.3-legit-0.13.0.jar`: take the `-mc<version>` part out and the rest reads as before.
+        let stem = match stem.strip_prefix("nexomod-mc") {
+            Some(rest) => {
+                let version_len = rest.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(rest.len());
+                if version_len > 0 && rest[version_len..].starts_with('-') {
+                    format!("nexomod{}", &rest[version_len..])
+                } else {
+                    stem
+                }
+            }
+            None => stem,
+        };
         // Longest base first, or `nexomod` would swallow `nexomod-legit`.
         //
         // `nexomod-light` is the name the Legit jar shipped under before 0.5.0.
@@ -489,6 +502,39 @@ impl NexoMod {
             .await
     }
 
+    /// The newest complete release for every Minecraft version that has one, highest Minecraft version first.
+    /// What the launcher offers per version: a release for another version never hides it.
+    pub async fn latest_per_version(&self) -> Result<Vec<Release>> {
+        // shortcut: same 40-release window as `newest_matching`; manifests are fetched at once, not one by one.
+        let releases = github::releases(&self.http, REPO, 40).await?;
+        use futures::StreamExt;
+        // A few at a time, in order: a burst of 40 would look like abuse, and `buffered` keeps GitHub's newest-first order.
+        let resolved: Vec<_> = futures::stream::iter(releases.into_iter().map(|release| async move {
+            let tag = release.tag_name.clone();
+            self.resolve_release(release).await.map_err(|err| tracing::warn!(%tag, %err, "skipping an unusable Nexo Mod release"))
+        }))
+        .buffered(6)
+        .collect()
+        .await;
+        let mut per_version: Vec<(Vec<u32>, Release)> = Vec::new();
+        // GitHub lists newest first, so the first one seen for a Minecraft version is the one to keep.
+        for release in resolved.into_iter().flatten() {
+            // A version that isn't dotted numbers (a snapshot id) can't be ordered, so it is left out.
+            let Some(key) = mc_key(&release.manifest.minecraft_version) else {
+                tracing::warn!(tag = %release.tag, "skipping a Nexo Mod release for a Minecraft version that isn't a plain number");
+                continue;
+            };
+            if !per_version.iter().any(|(k, _)| *k == key) {
+                per_version.push((key, release));
+            }
+        }
+        if per_version.is_empty() {
+            return Err(Error::invalid("no Nexo Mod release publishes a jar and a manifest.json"));
+        }
+        per_version.sort_by(|a, b| b.0.cmp(&a.0));
+        Ok(per_version.into_iter().map(|(_, r)| r).collect())
+    }
+
     async fn newest_matching(&self, wanted: impl Fn(&Release) -> bool) -> Result<Release> {
         // shortcut: only the newest 40 releases are looked at (one per Minecraft version per mod build), so an older line stops
         // matching; raise the page size when a second Minecraft line ships that often.
@@ -537,14 +583,13 @@ impl NexoMod {
                 ))
             })?;
 
-        let manifest: Manifest = self
-            .http
-            .get(&manifest_asset.browser_download_url)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+        // Same pin as the jars: the manifest must come from the mod's own releases, and a few KB is all it is.
+        if !manifest_asset.browser_download_url.starts_with("https://github.com/Lokifisch/nexo-mod/releases/download/") {
+            return Err(Error::invalid(format!("release {} serves its manifest from an unexpected address", release.tag_name)));
+        }
+        let response = self.http.get(&manifest_asset.browser_download_url).send().await?.error_for_status()?;
+        let manifest: Manifest = serde_json::from_slice(&crate::util::read_capped(response, 1 << 20).await?)
+            .map_err(|e| Error::invalid(format!("release {} has an unreadable manifest.json: {e}", release.tag_name)))?;
 
         assemble(release.tag_name.clone(), manifest, &release.assets)
     }
@@ -613,14 +658,25 @@ impl NexoMod {
         if !mc_newer(&instance.game_version, "26.3.99") || instance.has_mod(PAL_PROJECT_ID) {
             return Ok(false);
         }
-        tokio::time::timeout(
-            std::time::Duration::from_secs(60),
-            crate::content::Content::new(self.http.clone(), self.paths.clone()).install_modrinth(
-                instance,
-                PAL_PROJECT_ID,
-                crate::content::ProjectKind::Mod,
-            ),
-        )
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            let content = crate::content::Content::new(self.http.clone(), self.paths.clone());
+            let kind = crate::content::ProjectKind::Mod;
+            let plan = match content.plan(instance, PAL_PROJECT_ID, kind).await {
+                Ok(plan) => plan,
+                Err(first) => {
+                    // Modrinth lists the library for 26.4 but not for a patch release such as 26.4.1,
+                    // and the build is the same, so look it up under the minor version instead.
+                    let minor = instance.game_version.split('.').take(2).collect::<Vec<_>>().join(".");
+                    if minor == instance.game_version {
+                        return Err(first);
+                    }
+                    let mut lookup = instance.clone();
+                    lookup.game_version = minor;
+                    content.plan(&lookup, PAL_PROJECT_ID, kind).await?
+                }
+            };
+            content.install_plan(instance, kind, &plan).await
+        })
         .await
         .map_err(|_| Error::invalid("timed out installing Player Animation Library"))??;
         Ok(true)
@@ -752,9 +808,14 @@ impl NexoMod {
 
         // Only the lookup and the download have limits. They're what stands between
         // Play and the game when the network is slow, and neither has touched a file.
-        let release = tokio::time::timeout(std::time::Duration::from_secs(10), self.latest_for(&instance.game_version))
-            .await
-            .map_err(|_| Error::invalid("timed out looking for a Nexo Mod update"))??;
+        let release = match tokio::time::timeout(std::time::Duration::from_secs(10), self.latest_for(&instance.game_version)).await {
+            Ok(Ok(release)) => release,
+            // The library is already on disk: if this lookup failed too, the caller must still save the instance
+            // or the next Play downloads the library again.
+            _ if pal => return Ok(true),
+            Ok(Err(err)) => return Err(err),
+            Err(_) => return Err(Error::invalid("timed out looking for a Nexo Mod update")),
+        };
         if !update_due(instance, &release.manifest) {
             return Ok(pal);
         }
@@ -846,8 +907,12 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
 /// `a` is a later Minecraft release than `b`, comparing dotted numbers ("26.4" > "26.3", "26.3.1" > "26.3").
 /// Anything with a non-numeric part (a snapshot id) compares as not newer.
 fn mc_newer(a: &str, b: &str) -> bool {
-    let parts = |v: &str| v.split('.').map(|p| p.parse::<u32>().ok()).collect::<Option<Vec<_>>>();
-    matches!((parts(a), parts(b)), (Some(a), Some(b)) if a > b)
+    matches!((mc_key(a), mc_key(b)), (Some(a), Some(b)) if a > b)
+}
+
+/// "26.4.1" as [26, 4, 1], which orders the way Minecraft versions do; `None` for anything with a non-numeric part.
+fn mc_key(version: &str) -> Option<Vec<u32>> {
+    version.split('.').map(|p| p.parse::<u32>().ok()).collect()
 }
 
 fn update_due(instance: &Instance, manifest: &Manifest) -> bool {
@@ -1153,6 +1218,12 @@ mod tests {
             Edition::from_file_name("NexoMod-Light-0.5.0.Jar.disabled"),
             Some(Edition::Legit)
         );
+        // Builds for other Minecraft versions carry `-mc<version>` in the name.
+        assert_eq!(Edition::from_file_name("nexomod-mc26.3-0.13.0.jar"), Some(Edition::Tactical));
+        assert_eq!(Edition::from_file_name("nexomod-mc1.21.9-legit-0.13.0.jar"), Some(Edition::Legit));
+        assert_eq!(Edition::from_file_name("nexomod-mc26.3-legit-0.13.0.jar.disabled"), Some(Edition::Legit));
+        assert_eq!(Edition::from_file_name("nexomod-mc-0.13.0.jar"), None);
+        assert_eq!(Edition::from_file_name("nexomod-mcfoo-0.13.0.jar"), None);
         // Someone else's mod that merely starts the same way.
         assert_eq!(Edition::from_file_name("nexomod-addon-1.0.jar"), None);
         assert_eq!(Edition::from_file_name("nexomodular-2.jar"), None);
@@ -1187,6 +1258,11 @@ mod tests {
         assert!(!mc_newer("26.3", "26.3"));
         assert!(!mc_newer("26.1.2", "26.3"));
         assert!(!mc_newer("26.4-rc-1", "26.3"));
+        // Sorting by the key is a total order: 26.4.1 > 26.4 > 26.3 > 1.21.11 > 1.21.9, and odd ids have no key.
+        let mut versions = ["1.21.9", "26.4", "1.21.11", "26.4.1", "26.3"].map(|v| (mc_key(v).unwrap(), v));
+        versions.sort_by(|a, b| b.0.cmp(&a.0));
+        assert_eq!(versions.map(|(_, v)| v), ["26.4.1", "26.4", "26.3", "1.21.11", "1.21.9"]);
+        assert!(mc_key("26.4-pre1").is_none() && mc_key("").is_none());
     }
 
     #[tokio::test]

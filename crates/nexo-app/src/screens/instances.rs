@@ -84,19 +84,20 @@ fn create_form(app: &App) -> Element<'_, Message> {
     .width(160);
 
     // Whether this version can have Nexo Mod decides what the form offers.
-    let nexo_target = app.nexo_release.as_ref().map(|release| release.manifest.minecraft_version.as_str());
-    let nexo_line: Element<'_, Message> = match nexo_target {
-        Some(target) if target == app.new_version => crate::lively::checkbox(app.new_with_nexo)
+    let nexo_line: Element<'_, Message> = if app.release_for_version(&app.new_version).is_some() {
+        crate::lively::checkbox(app.new_with_nexo)
             .label("Add Nexo Mod")
             .text_size(13)
             .on_toggle(Message::NewWithNexoToggled)
             .style(theme::check)
-            .into(),
-        Some(target) => text(format!("Nexo Mod only runs on Minecraft {target}, so this one won't have it."))
+            .into()
+    } else if !app.nexo_releases.is_empty() {
+        text(format!("Nexo Mod isn't built for Minecraft {} yet, so this one won't have it.", app.new_version))
             .size(12)
             .color(theme::amber())
-            .into(),
-        None => text("Fabric loader, installed automatically.").size(12).color(theme::muted()).into(),
+            .into()
+    } else {
+        text("Fabric loader, installed automatically.").size(12).color(theme::muted()).into()
     };
 
     let create = button(text("Create").size(14))
@@ -160,7 +161,7 @@ fn card<'a>(app: &'a App, instance: &'a Instance) -> Element<'a, Message> {
     .spacing(10)
     .align_y(iced::Center);
     // What Play can't sort out by itself, and what it can but the player may want now.
-    let release = app.nexo_release.as_ref().filter(|release| release.manifest.supports(instance));
+    let release = app.release_for_instance(instance).filter(|release| release.manifest.supports(instance));
     if app.nexo_mod_outdated(instance) && release.is_none() {
         title = title.push(
             container(text("NEXO UPDATE").size(10).font(theme::bold()))
