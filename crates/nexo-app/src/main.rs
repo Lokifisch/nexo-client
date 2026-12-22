@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 /// Minecraft version new instances default to — the single version `Mod/`
 /// targets for v1.
-const DEFAULT_GAME_VERSION: &str = "26.3";
+const DEFAULT_GAME_VERSION: &str = "26.4";
 /// How long measured instance sizes are reused before the next walk.
 const SIZES_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -266,6 +266,8 @@ pub struct App {
     /// Filter over the instance list, by name.
     instance_query: String,
     new_version: String,
+    /// Per instance: the Minecraft version picked for Migrate (absent = the default below).
+    migrate_to: std::collections::HashMap<String, String>,
     /// Whether a new instance gets Nexo Mod, when its version can have it.
     new_with_nexo: bool,
     /// Open export picker: instance id and (top-level entry, included).
@@ -796,6 +798,7 @@ pub enum Message {
     SyncOptions(String),
     /// Instance id, target Minecraft version.
     MigrateInstance(String, String),
+    MigrateTargetChanged(String, String),
     InstanceMigrated(Result<String, String>),
     OptionsSynced(Result<(String, usize), String>),
     /// The live watch loop for a since-closed instance has returned; nothing
@@ -840,6 +843,7 @@ impl App {
             creating: false,
             instance_query: String::new(),
             new_version: DEFAULT_GAME_VERSION.to_string(),
+            migrate_to: Default::default(),
             new_with_nexo: true,
             export_pick: None,
             planning: Vec::new(),
@@ -1108,6 +1112,8 @@ impl App {
             Message::VersionsLoaded(versions) => {
                 if !versions.is_empty() {
                     self.game_versions = versions;
+                    // A pick may have dropped out of the list; an armed click must not carry over to another target.
+                    self.armed = None;
                 }
                 Task::none()
             }
@@ -2730,6 +2736,13 @@ impl App {
                 Task::none()
             }
 
+            Message::MigrateTargetChanged(id, to) => {
+                // A different target is a different decision: the arming click no longer counts.
+                self.armed = None;
+                self.migrate_to.insert(id, to);
+                Task::none()
+            }
+
             Message::MigrateInstance(id, to) => {
                 let Some(core) = self.core.clone() else {
                     return Task::none();
@@ -3853,6 +3866,25 @@ impl App {
             }
             _ => false,
         }
+    }
+
+    /// Releases newer than `current`, newest first.
+    fn newer_versions(&self, current: &str) -> Vec<String> {
+        match self.game_versions.iter().position(|v| v == current) {
+            Some(at) => self.game_versions[..at].to_vec(),
+            None => Vec::new(),
+        }
+    }
+
+    /// The version Migrate would go to: the pick if it is still newer, else the mod's default, else the newest.
+    fn migrate_target(&self, instance: &nexo_core::instance::Instance) -> Option<String> {
+        let newer = self.newer_versions(&instance.game_version);
+        self.migrate_to
+            .get(&instance.id)
+            .filter(|v| newer.contains(v))
+            .cloned()
+            .or_else(|| newer.iter().find(|v| v.as_str() == DEFAULT_GAME_VERSION).cloned())
+            .or_else(|| newer.first().cloned())
     }
 
     /// `target` is a later release than `current`, by Mojang's own ordering

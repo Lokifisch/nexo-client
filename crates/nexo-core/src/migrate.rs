@@ -102,7 +102,7 @@ impl crate::Nexo {
         // From here on nothing returns early: old jars are already being
         // replaced, so the manifest must be saved whatever happens.
         let nexo_release = if instance.mods.iter().any(|m| m.source == ModSource::NexoMod) {
-            Some(self.nexo_mod.latest_including_prereleases().await)
+            Some(self.nexo_mod.latest_for(to_version).await)
         } else {
             None
         };

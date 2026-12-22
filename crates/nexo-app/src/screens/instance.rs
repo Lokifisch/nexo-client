@@ -1883,18 +1883,7 @@ fn details_card<'a>(app: &'a App, instance: &'a Instance, running: bool) -> Elem
                     // see `nexo_core::options_sync`.
                     // Only offered while the instance is behind the version
                     // Nexo Mod targets. See `nexo_core::migrate`.
-                    button(text(migrate_label(app, instance, crate::DEFAULT_GAME_VERSION, "")).size(13))
-                        .padding([7, 13])
-                        .style(theme::ghost_button)
-                        .on_press_maybe(
-                            (!running
-                                && !app.is_busy()
-                                && app.is_newer_version(crate::DEFAULT_GAME_VERSION, &instance.game_version))
-                                .then(|| Message::MigrateInstance(
-                                    instance.id.clone(),
-                                    crate::DEFAULT_GAME_VERSION.to_string(),
-                                ))
-                        ),
+                    migrate_picker(app, instance, running),
                     button(text("Sync options to all").size(13))
                         .padding([7, 13])
                         .style(theme::ghost_button)
@@ -1931,6 +1920,31 @@ fn details_card<'a>(app: &'a App, instance: &'a Instance, running: bool) -> Elem
     .padding(16)
     .width(Fill)
     .style(theme::card)
+    .into()
+}
+
+/// A list of the newer Minecraft versions and the button that migrates to the one picked.
+/// Nothing is shown when the instance is already on the newest.
+fn migrate_picker<'a>(app: &'a App, instance: &Instance, running: bool) -> Element<'a, Message> {
+    let Some(target) = app.migrate_target(instance) else {
+        return Space::new().into();
+    };
+    let id = instance.id.clone();
+    let picker = crate::dropdown::dropdown(app.newer_versions(&instance.game_version), Some(target.clone()), {
+        let id = id.clone();
+        move |v: String| Message::MigrateTargetChanged(id.clone(), v)
+    })
+    .padding(7)
+    .width(110);
+    row![
+        picker,
+        button(text(migrate_label(app, instance, &target, "")).size(13))
+            .padding([7, 13])
+            .style(theme::ghost_button)
+            .on_press_maybe((!running && !app.is_busy()).then(|| Message::MigrateInstance(id, target))),
+    ]
+    .spacing(6)
+    .align_y(iced::Center)
     .into()
 }
 

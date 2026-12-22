@@ -479,7 +479,20 @@ impl NexoMod {
     /// The newest release of any kind, prereleases included. Nexo Mod ships
     /// alpha builds, so this is the one the UI wants.
     pub async fn latest_including_prereleases(&self) -> Result<Release> {
-        let releases = github::releases(&self.http, REPO, 10).await?;
+        self.newest_matching(|_| true).await
+    }
+
+    /// The newest complete release built for `game_version`. A release for another
+    /// Minecraft version published later does not hide it.
+    pub async fn latest_for(&self, game_version: &str) -> Result<Release> {
+        self.newest_matching(|r| r.manifest.minecraft_version == game_version)
+            .await
+    }
+
+    async fn newest_matching(&self, wanted: impl Fn(&Release) -> bool) -> Result<Release> {
+        // shortcut: only the newest 40 releases are looked at (one per Minecraft version per mod build), so an older line stops
+        // matching; raise the page size when a second Minecraft line ships that often.
+        let releases = github::releases(&self.http, REPO, 40).await?;
 
         // GitHub returns newest first; take the first one carrying both
         // required assets rather than assuming the newest is complete. A
@@ -489,12 +502,13 @@ impl NexoMod {
         for release in releases {
             let tag = release.tag_name.clone();
             match self.resolve_release(release).await {
-                Ok(resolved) => return Ok(resolved),
+                Ok(resolved) if wanted(&resolved) => return Ok(resolved),
+                Ok(_) => {}
                 Err(err) => tracing::warn!(%tag, %err, "skipping an unusable Nexo Mod release"),
             }
         }
         Err(Error::invalid(
-            "no Nexo Mod release publishes both a jar and a manifest.json yet",
+            "no Nexo Mod release publishes a jar and a manifest.json (for the wanted Minecraft version, if one was asked for)",
         ))
     }
 
@@ -581,7 +595,35 @@ impl NexoMod {
         .await
         .map_err(|_| Error::invalid("timed out downloading Nexo Mod"))??;
 
-        self.place(instance, release, build, &bytes).await
+        self.place(instance, release, build, &bytes).await?;
+        // The mod is in place either way; a failed library download is retried on the next Play.
+        if let Err(err) = self.ensure_animation_library(instance).await {
+            tracing::warn!(%err, "could not install Player Animation Library");
+        }
+        Ok(())
+    }
+
+    /// Nexo Mod for Minecraft 26.4 and later needs Player Animation Library as a mod of its own:
+    /// 1.3.0 refuses to load nested inside another jar, so the mod can no longer carry it.
+    /// Modrinth is where its 26.4 build lives, and `latest_version` picks the one for this instance.
+    /// Returns whether it installed anything (the instance then needs saving).
+    async fn ensure_animation_library(&self, instance: &mut Instance) -> Result<bool> {
+        const PAL_PROJECT_ID: &str = "ha1mEyJS";
+        // 26.3.x still bundles its own copy, so only 26.4 and later (26.3.99 sorts above every 26.3 patch).
+        if !mc_newer(&instance.game_version, "26.3.99") || instance.has_mod(PAL_PROJECT_ID) {
+            return Ok(false);
+        }
+        tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            crate::content::Content::new(self.http.clone(), self.paths.clone()).install_modrinth(
+                instance,
+                PAL_PROJECT_ID,
+                crate::content::ProjectKind::Mod,
+            ),
+        )
+        .await
+        .map_err(|_| Error::invalid("timed out installing Player Animation Library"))??;
+        Ok(true)
     }
 
     /// The disk half of [`NexoMod::install`], split out so the switch
@@ -681,6 +723,9 @@ impl NexoMod {
         instance: &mut Instance,
         progress: Option<&tokio::sync::mpsc::UnboundedSender<crate::minecraft::download::Progress>>,
     ) -> Result<bool> {
+        if installed(instance).is_none() {
+            return Ok(false);
+        }
         let Some(current) = installed(instance) else {
             return Ok(false);
         };
@@ -695,14 +740,23 @@ impl NexoMod {
         if hand_copied(current, on_disk.as_deref()) || self.has_untracked_jar(&mods, &current.file_name).await {
             return Ok(false);
         }
+        // Instances that got Nexo Mod before it needed the library (or were migrated to 26.4) get it here,
+        // after the guards above so a hand-copied dev jar's instance is left alone. `true` makes the caller save.
+        let pal = match self.ensure_animation_library(instance).await {
+            Ok(changed) => changed,
+            Err(err) => {
+                tracing::warn!(%err, "could not install Player Animation Library");
+                false
+            }
+        };
 
         // Only the lookup and the download have limits. They're what stands between
         // Play and the game when the network is slow, and neither has touched a file.
-        let release = tokio::time::timeout(std::time::Duration::from_secs(10), self.latest_including_prereleases())
+        let release = tokio::time::timeout(std::time::Duration::from_secs(10), self.latest_for(&instance.game_version))
             .await
             .map_err(|_| Error::invalid("timed out looking for a Nexo Mod update"))??;
         if !update_due(instance, &release.manifest) {
-            return Ok(false);
+            return Ok(pal);
         }
         if let Some(progress) = progress {
             let _ = progress.send(crate::minecraft::download::Progress::Stage("Updating Nexo Mod".into()));
@@ -787,6 +841,13 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
         (Ok(latest), Ok(current)) => latest > current,
         _ => false,
     }
+}
+
+/// `a` is a later Minecraft release than `b`, comparing dotted numbers ("26.4" > "26.3", "26.3.1" > "26.3").
+/// Anything with a non-numeric part (a snapshot id) compares as not newer.
+fn mc_newer(a: &str, b: &str) -> bool {
+    let parts = |v: &str| v.split('.').map(|p| p.parse::<u32>().ok()).collect::<Option<Vec<_>>>();
+    matches!((parts(a), parts(b)), (Some(a), Some(b)) if a > b)
 }
 
 fn update_due(instance: &Instance, manifest: &Manifest) -> bool {
@@ -1116,6 +1177,16 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn minecraft_versions_compare_by_number() {
+        assert!(mc_newer("26.4", "26.3"));
+        assert!(mc_newer("26.3.1", "26.3"));
+        assert!(mc_newer("26.10", "26.9"));
+        assert!(!mc_newer("26.3", "26.3"));
+        assert!(!mc_newer("26.1.2", "26.3"));
+        assert!(!mc_newer("26.4-rc-1", "26.3"));
     }
 
     #[tokio::test]
